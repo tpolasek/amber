@@ -44,11 +44,13 @@ SERVICE_PATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -v 'node_modules' | awk
   exit 1
 }
 
+# grep exits 1 when nothing listens; || true keeps pipefail from ending the
+# script on a free port, which is exactly the clean-install case.
 listener_pid() {
   if command -v ss >/dev/null 2>&1; then
-    ss -tlnp "sport = :$PORT" 2>/dev/null | grep -o 'pid=[0-9]\+' | head -1 | cut -d= -f2
+    ss -tlnp "sport = :$PORT" 2>/dev/null | grep -o 'pid=[0-9]\+' | head -1 | cut -d= -f2 || true
   else
-    lsof -tiTCP:"$PORT" -sTCP:LISTEN -nP 2>/dev/null | head -1
+    lsof -tiTCP:"$PORT" -sTCP:LISTEN -nP 2>/dev/null | head -1 || true
   fi
 }
 
