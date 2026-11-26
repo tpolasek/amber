@@ -3,7 +3,6 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { appendFile, mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { createInterface } from "node:readline";
 import { randomInt, randomUUID } from "node:crypto";
 import type { AgentSessionSummary, Message, Session, SessionSummary } from "./types.js";
 import { BASIC_ENGLISH_2000 } from "./basic-english-2000.js";
@@ -26,6 +25,10 @@ const LOG_SUFFIX = ".log.jsonl";
 
 /** Sessions kept fully materialized in memory; the least recently used is evicted. */
 const CACHE_LIMIT_DEFAULT = 10;
+/** Message characters the cache may hold before the least recently used session goes. */
+const CACHE_CHAR_BUDGET_DEFAULT = 128 * 1024 * 1024;
+/** Update lines a log must carry before their bulk alone justifies a rewrite. */
+const UPDATE_REWRITE_FLOOR_CHARS = 4 * 1024 * 1024;
 
 /** Logs scanned in parallel during a content search. */
 const SEARCH_CONCURRENCY = 4;
@@ -47,18 +50,38 @@ interface SessionMetadata {
   preview: string;
 }
 
+/** What a session's log currently holds, for the rewrite rules in #appendOperations. */
+interface LogStats {
+  lines: number;
+  chars: number;
+  /** Characters of update operations, which repeat messages already in the log. */
+  updateChars: number;
+}
+
 export class SessionStore {
   readonly #directory: string;
   readonly #planDirectory: string;
   readonly #cacheLimit: number;
+  readonly #cacheCharBudget: number;
   readonly #cache = new Map<string, Session>();
+  readonly #cacheChars = new Map<string, number>();
+  #cacheCharsTotal = 0;
   readonly #writeChains = new Map<string, Promise<void>>();
-  readonly #logLines = new Map<string, number>();
+  readonly #logStats = new Map<string, LogStats>();
 
-  constructor(directory: string, planDirectory = join(dirname(directory), "plans"), cacheLimit = CACHE_LIMIT_DEFAULT) {
+  /** Sessions that stay materialized whatever the budget, such as those with a live run. */
+  isPinned?: (sessionId: string) => boolean;
+
+  constructor(
+    directory: string,
+    planDirectory = join(dirname(directory), "plans"),
+    cacheLimit = CACHE_LIMIT_DEFAULT,
+    cacheCharBudget = CACHE_CHAR_BUDGET_DEFAULT,
+  ) {
     this.#directory = directory;
     this.#planDirectory = planDirectory;
     this.#cacheLimit = cacheLimit;
+    this.#cacheCharBudget = cacheCharBudget;
   }
 
   async initialize(): Promise<void> {
@@ -153,6 +176,9 @@ export class SessionStore {
         if (error.code !== "ENOENT") throw error;
       });
       this.#cache.delete(id);
+      this.#cacheCharsTotal -= this.#cacheChars.get(id) ?? 0;
+      this.#cacheChars.delete(id);
+      this.#logStats.delete(id);
       return true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
@@ -245,18 +271,16 @@ export class SessionStore {
     }
     const metadata = await this.#readMetadata(id);
     if (!metadata) return null;
-    const { messages, lines, torn } = await this.#readLog(id);
+    const { messages, stats, torn } = await this.#readLog(id);
     const session: Session = { ...metadata.session, messages };
     this.#cacheSession(session);
-    this.#logLines.set(id, lines);
-    // Log growth is bounded at write time (#appendOperations collapses a log
-    // that dwarfs the conversation), so a load never rewrites for size. A torn
-    // tail is the exception: a crash mid-append leaves bytes without a final
-    // newline, and the next append would merge onto them and be lost. Rewrite
-    // canonically from the replayed state first. A torn tail also implies the
-    // previous process died, so no live writer with queued operations exists
-    // to race this rewrite.
-    if (torn) {
+    this.#logStats.set(id, stats);
+    // A torn tail means a crash mid-append left bytes without a final newline,
+    // and the next append would merge onto them and be lost; a log dwarfed by
+    // update lines was written before the byte rule bounded it. Both are
+    // rewritten canonically from the replayed state. Only uncached sessions
+    // are loaded, so no live writer with queued operations can race this.
+    if (torn || updateOutweighsConversation(stats)) {
       await this.#enqueue(id, () => this.#rewriteLog(session));
     }
     return session;
@@ -279,13 +303,13 @@ export class SessionStore {
     const metaPath = this.#metaPath(session.id);
     const metaTemporary = `${metaPath}.${process.pid}.${randomUUID()}.tmp`;
     const id = session.id;
-    const lineCount = session.messages.length;
+    const stats: LogStats = { lines: session.messages.length, chars: canonical.length, updateChars: 0 };
     await this.#enqueue(id, async () => {
       await writeFile(logTemporary, canonical, "utf8");
       await rename(logTemporary, logPath);
       await writeFile(metaTemporary, meta, "utf8");
       await rename(metaTemporary, metaPath);
-      this.#logLines.set(id, lineCount);
+      this.#logStats.set(id, stats);
     });
   }
 
@@ -437,9 +461,15 @@ export class SessionStore {
     this.#cacheSession(session);
     session.updatedAt = new Date().toISOString();
     const logPath = this.#logPath(session.id);
+    let updateChars = 0;
     // Serialized synchronously so later mutations of the live session cannot
     // tear a write that is queued behind the session's write chain.
-    const lines = `${operations.map((operation) => JSON.stringify(operation)).join("\n")}\n`;
+    const serialized = operations.map((operation) => {
+      const json = JSON.stringify(operation);
+      if (operation.op === "update") updateChars += json.length + 1;
+      return json;
+    });
+    const lines = `${serialized.join("\n")}\n`;
     const metaPath = this.#metaPath(session.id);
     const metaTemporary = `${metaPath}.${process.pid}.${randomUUID()}.tmp`;
     const meta = `${JSON.stringify(this.#metadataOf(session), null, 2)}\n`;
@@ -448,9 +478,14 @@ export class SessionStore {
       await appendFile(logPath, lines);
       await writeFile(metaTemporary, meta, "utf8");
       await rename(metaTemporary, metaPath);
-      const lines_ = (this.#logLines.get(id) ?? 0) + lineCount;
-      this.#logLines.set(id, lines_);
-      if (lines_ > this.#compactionThreshold(session.messages.length)) {
+      const previous = this.#logStats.get(id) ?? { lines: 0, chars: 0, updateChars: 0 };
+      const grown: LogStats = {
+        lines: previous.lines + lineCount,
+        chars: previous.chars + lines.length,
+        updateChars: previous.updateChars + updateChars,
+      };
+      this.#logStats.set(id, grown);
+      if (grown.lines > this.#compactionThreshold(session.messages.length) || updateOutweighsConversation(grown)) {
         await this.#rewriteLog(session);
       }
     });
@@ -471,18 +506,28 @@ export class SessionStore {
   async #rewriteLog(session: Session): Promise<void> {
     const logPath = this.#logPath(session.id);
     const temporary = `${logPath}.${process.pid}.${randomUUID()}.tmp`;
-    await writeFile(temporary, canonicalLines(session.messages), "utf8");
+    const canonical = canonicalLines(session.messages);
+    await writeFile(temporary, canonical, "utf8");
     await rename(temporary, logPath);
-    this.#logLines.set(session.id, session.messages.length);
+    this.#logStats.set(session.id, { lines: session.messages.length, chars: canonical.length, updateChars: 0 });
   }
 
   #cacheSession(session: Session): void {
+    const previous = this.#cacheChars.get(session.id);
+    if (previous !== undefined) this.#cacheCharsTotal -= previous;
     this.#cache.delete(session.id);
     this.#cache.set(session.id, session);
-    while (this.#cache.size > this.#cacheLimit) {
-      const oldest = this.#cache.keys().next().value;
-      if (oldest === undefined) break;
-      this.#cache.delete(oldest);
+    const chars = residentChars(session);
+    this.#cacheChars.set(session.id, chars);
+    this.#cacheCharsTotal += chars;
+    // Map iteration is insertion order, so the least recently used entry comes
+    // first and the session just inserted is only reached once it is alone.
+    for (const id of this.#cache.keys()) {
+      if (this.#cache.size <= this.#cacheLimit && this.#cacheCharsTotal <= this.#cacheCharBudget) break;
+      if (id === session.id || this.isPinned?.(id)) continue;
+      this.#cache.delete(id);
+      this.#cacheCharsTotal -= this.#cacheChars.get(id) ?? 0;
+      this.#cacheChars.delete(id);
     }
   }
 
@@ -548,64 +593,44 @@ export class SessionStore {
   async #findContentMatch(id: string, needle: string): Promise<string | null> {
     const cached = this.#cache.get(id);
     if (cached) return firstMessageMatch(cached.messages, needle);
-    const stream = createReadStream(this.#logPath(id), { encoding: "utf8" });
-    const lines = createInterface({ input: stream, crlfDelay: Infinity });
     const replayed = new Map<string, Message>();
-    try {
-      for await (const line of lines) {
-        if (!line) continue;
-        try {
-          applyOperation(replayed, JSON.parse(line) as MessageLogOperation);
-        } catch {
-          continue;
-        }
+    const exists = await streamLogLines(this.#logPath(id), (line) => {
+      if (!line) return;
+      try {
+        applyOperation(replayed, JSON.parse(line) as MessageLogOperation);
+      } catch {
+        // Damaged lines are skipped; a content search only needs the survivors.
       }
-      return firstMessageMatch(replayed.values(), needle);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-      throw error;
-    } finally {
-      lines.close();
-      stream.destroy();
-    }
+    });
+    return exists === null ? null : firstMessageMatch(replayed.values(), needle);
   }
 
-  async #readLog(id: string): Promise<{ messages: Message[]; lines: number; torn: boolean }> {
-    let contents: string;
-    try {
-      contents = await readFile(this.#logPath(id), "utf8");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { messages: [], lines: 0, torn: false };
-      throw error;
-    }
-    // A well-formed log ends with a newline. Anything after the last newline is
-    // a write the crash interrupted; an unparseable final complete line is the
-    // same damage after a later append merged onto it.
-    const rawLines = contents.split("\n");
-    const partialTail = contents.endsWith("\n") ? "" : (rawLines.pop() ?? "");
-    let lastCompleteIndex = -1;
-    for (let index = 0; index < rawLines.length; index += 1) {
-      if (rawLines[index]) lastCompleteIndex = index;
-    }
-    let torn = partialTail !== "";
+  // A well-formed log ends with a newline. Anything after the last newline is
+  // a write the crash interrupted; an unparseable final complete line is the
+  // same damage after a later append merged onto it.
+  async #readLog(id: string): Promise<{ messages: Message[]; stats: LogStats; torn: boolean }> {
     // A Map preserves insertion order, and re-setting an existing key replaces
     // it in place, which is exactly the update-in-place replay semantic.
     const replayed = new Map<string, Message>();
-    let lines = 0;
-    for (let index = 0; index < rawLines.length; index += 1) {
-      const line = rawLines[index];
-      if (!line) continue;
+    const stats: LogStats = { lines: 0, chars: 0, updateChars: 0 };
+    let lastLineDamaged = false;
+    const complete = await streamLogLines(this.#logPath(id), (line) => {
+      stats.chars += line.length + 1;
+      if (!line) return;
       let operation: MessageLogOperation;
       try {
         operation = JSON.parse(line) as MessageLogOperation;
       } catch {
-        if (index === lastCompleteIndex) torn = true;
-        continue;
+        lastLineDamaged = true;
+        return;
       }
+      lastLineDamaged = false;
+      if (operation.op === "update") stats.updateChars += line.length + 1;
       applyOperation(replayed, operation);
-      lines += 1;
-    }
-    return { messages: [...replayed.values()], lines, torn };
+      stats.lines += 1;
+    });
+    if (complete === null) return { messages: [], stats, torn: false };
+    return { messages: [...replayed.values()], stats, torn: !complete || lastLineDamaged };
   }
 
   /** The flat `<id>.meta.json` document: session fields plus list summaries. */
@@ -684,6 +709,54 @@ function canonicalLines(messages: Message[]): string {
   return messages.length
     ? `${messages.map((message) => JSON.stringify({ op: "add", message })).join("\n")}\n`
     : "";
+}
+
+/**
+ * Streams the newline-terminated lines of a log to `visit` without holding the
+ * whole file. Resolves to null when the file does not exist, false when it
+ * ended without a newline (that partial tail is withheld), true otherwise.
+ */
+async function streamLogLines(path: string, visit: (line: string) => void): Promise<boolean | null> {
+  let pending = "";
+  // Large reads keep the per-chunk overhead down; each still parses in a few
+  // milliseconds, so the event loop gets its turn between chunks.
+  try {
+    for await (const chunk of createReadStream(path, { encoding: "utf8", highWaterMark: 1024 * 1024 })) {
+      pending += chunk;
+      let start = 0;
+      let newline = pending.indexOf("\n", start);
+      while (newline !== -1) {
+        visit(pending.slice(start, newline));
+        start = newline + 1;
+        newline = pending.indexOf("\n", start);
+      }
+      pending = start === 0 ? pending : pending.slice(start);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  return pending === "";
+}
+
+/** Message characters a materialized session retains; its strings dominate, its object overhead does not. */
+function residentChars(session: Session): number {
+  let total = 0;
+  for (const message of session.messages) {
+    total += message.content.length + (message.thinking?.length ?? 0) + (message.thinkingSignature?.length ?? 0);
+    for (const image of message.images ?? []) total += image.data.length;
+    for (const call of message.toolCalls ?? []) total += call.output.length;
+  }
+  return total;
+}
+
+/**
+ * Tool results are appended as placeholders and later updated with their full
+ * output, so update lines repeat what the log already holds. Once they carry
+ * more than the rest of the log, a canonical rewrite is cheaper than carrying them.
+ */
+function updateOutweighsConversation(stats: LogStats): boolean {
+  return stats.updateChars > UPDATE_REWRITE_FLOOR_CHARS && stats.updateChars * 2 > stats.chars;
 }
 
 function applyOperation(replayed: Map<string, Message>, operation: MessageLogOperation): void {

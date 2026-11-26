@@ -215,6 +215,7 @@ let agentDefinitions: AgentDefinition[] = [];
 const loginCatalogActivations = new Map<string, Promise<void>>();
 let claudeCodeTools = createClaudeCodeTools(agentDefinitions);
 const activeSessions = new ActiveSessionRuns();
+store.isPinned = (sessionId) => activeSessions.has(sessionId);
 const queuedSessionMessages = new SessionInputPriorityQueue();
 const interruptibleSessions = new Set<string>();
 const manuallyAbortedSessions = new Set<string>();

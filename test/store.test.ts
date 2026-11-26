@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { SessionStore } from "../src/store.js";
@@ -469,6 +469,135 @@ test("repairs a torn final log line so the next append survives", async () => {
     (await reopened.get(session.id))?.messages.map((message) => message.id),
     ["user-1", "user-2"],
   );
+});
+
+test("replays a log that spans many read chunks without losing a line", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "amber-store-chunks-"));
+  const store = new SessionStore(directory);
+  await store.initialize();
+  const session = await store.create();
+  const messages = Array.from({ length: 200 }, (_, index) => userMessage(`m${index}`, `${"x".repeat(1_000)}${index}`));
+  await store.appendMessages(session, messages);
+  assert.ok((await stat(join(directory, `${session.id}.log.jsonl`))).size > 64 * 1024);
+
+  const restarted = new SessionStore(directory);
+  await restarted.initialize();
+  const loaded = await restarted.get(session.id);
+  assert.equal(loaded?.messages.length, 200);
+  assert.deepEqual(loaded?.messages.map((message) => message.id), messages.map((message) => message.id));
+  assert.equal(loaded?.messages[199]?.content.endsWith("199"), true);
+});
+
+test("repairs an unparseable final line but leaves earlier damage in place", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "amber-store-damaged-"));
+  const store = new SessionStore(directory);
+  await store.initialize();
+  const session = await store.create();
+  const user = userMessage("user-1", "Survivor");
+  await store.appendMessages(session, [user]);
+  const logPath = join(directory, `${session.id}.log.jsonl`);
+  const healthy = await readFile(logPath, "utf8");
+
+  // A complete but unparseable last line is the same damage as a torn tail
+  // once a later append has merged onto it.
+  await writeFile(logPath, `${healthy}\n{"op":"add","message":{"id":"broken"\n`, "utf8");
+  const restarted = new SessionStore(directory);
+  await restarted.initialize();
+  const loaded = await restarted.get(session.id);
+  assert.deepEqual(loaded?.messages.map((message) => message.id), ["user-1"]);
+  assert.equal((await readFile(logPath, "utf8")).includes("broken"), false);
+
+  // Damage followed by a healthy line is not a torn tail: the log is left as written.
+  await writeFile(logPath, `not json\n${healthy}`, "utf8");
+  const reopened = new SessionStore(directory);
+  await reopened.initialize();
+  assert.deepEqual((await reopened.get(session.id))?.messages.map((message) => message.id), ["user-1"]);
+  assert.equal((await readFile(logPath, "utf8")).startsWith("not json\n"), true);
+});
+
+test("collapses a log swollen by large update lines regardless of line count", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "amber-store-bloat-"));
+  const store = new SessionStore(directory);
+  await store.initialize();
+  const session = await store.create();
+  const assistant: import("../src/types.js").Message = { id: "assistant-1", role: "assistant", content: "", createdAt: new Date().toISOString(), status: "streaming" };
+  await store.appendMessages(session, [assistant]);
+  // Fewer lines than the line-count rule allows (1 message -> 260 lines), but
+  // the update lines outweigh the conversation many times over, so the log is
+  // collapsed as soon as they pass the floor; only the updates since the last
+  // rewrite remain.
+  for (let index = 0; index < 250; index += 1) {
+    assistant.content = `${"y".repeat(20_000)}${index}`;
+    await store.updateMessage(session, assistant);
+  }
+  const logPath = join(directory, `${session.id}.log.jsonl`);
+  assert.ok((await readFile(logPath, "utf8")).trim().split("\n").length < 100);
+  assert.ok((await stat(logPath)).size < 4 * 1024 * 1024);
+
+  const restarted = new SessionStore(directory);
+  await restarted.initialize();
+  assert.equal((await restarted.get(session.id))?.messages[0]?.content.endsWith("249"), true);
+});
+
+test("collapses a bloated log written before the byte rule when it is loaded", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "amber-store-legacy-"));
+  const store = new SessionStore(directory);
+  await store.initialize();
+  const session = await store.create();
+  const assistant: import("../src/types.js").Message = { id: "assistant-1", role: "assistant", content: "start", createdAt: new Date().toISOString(), status: "complete" };
+  await store.appendMessages(session, [assistant]);
+  const logPath = join(directory, `${session.id}.log.jsonl`);
+  const updates = Array.from({ length: 250 }, (_, index) => JSON.stringify({
+    op: "update",
+    message: { ...assistant, content: `${"y".repeat(20_000)}${index}` },
+  }));
+  await appendFile(logPath, `${updates.join("\n")}\n`, "utf8");
+  assert.ok((await stat(logPath)).size > 4 * 1024 * 1024);
+
+  const restarted = new SessionStore(directory);
+  await restarted.initialize();
+  const loaded = await restarted.get(session.id);
+  assert.equal(loaded?.messages[0]?.content.endsWith("249"), true);
+  assert.equal((await readFile(logPath, "utf8")).trim().split("\n").length, 1);
+});
+
+test("keeps materialized sessions within a character budget", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "amber-store-budget-"));
+  const store = new SessionStore(directory, undefined, 10, 2_500);
+  await store.initialize();
+  const first = await store.create();
+  const second = await store.create();
+  const third = await store.create();
+  for (const [session, id] of [[first, "a"], [second, "b"], [third, "c"]] as const) {
+    await store.appendMessages(session, [userMessage(id, "z".repeat(1_000))]);
+  }
+  // Three 1,000-character sessions exceed the 2,500 budget; the least recently
+  // used one goes, and the rest stay live.
+  assert.equal(await store.get(third.id), third);
+  assert.equal(await store.get(second.id), second);
+  const reloadedFirst = await store.get(first.id);
+  assert.notEqual(reloadedFirst, first);
+  assert.equal(reloadedFirst?.messages[0]?.content.length, 1_000);
+});
+
+test("keeps a session with a live run resident whatever the budget", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "amber-store-pinned-"));
+  const store = new SessionStore(directory, undefined, 10, 2_500);
+  const pinned = new Set<string>();
+  store.isPinned = (sessionId) => pinned.has(sessionId);
+  await store.initialize();
+  const first = await store.create();
+  pinned.add(first.id);
+  const second = await store.create();
+  const third = await store.create();
+  for (const [session, id] of [[first, "a"], [second, "b"], [third, "c"]] as const) {
+    await store.appendMessages(session, [userMessage(id, "z".repeat(1_000))]);
+  }
+  assert.equal(await store.get(first.id), first);
+  assert.equal(await store.get(third.id), third);
+  const reloadedSecond = await store.get(second.id);
+  assert.notEqual(reloadedSecond, second);
+  assert.equal(reloadedSecond?.id, second.id);
 });
 
 test("searches session contents and returns the first matching excerpt", async () => {
