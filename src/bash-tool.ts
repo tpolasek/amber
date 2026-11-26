@@ -6,7 +6,6 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { abortError } from "./abort-error.js";
 import { ChildStopper } from "./child-process.js";
-import { isWithinAnyDirectory } from "./paths.js";
 import type { ToolDefinition, ToolStatus, ToolStatusDisplay } from "./types.js";
 
 export const DEFAULT_BASH_TIMEOUT_S = 120;
@@ -19,7 +18,7 @@ export const BASH_TOOL: ToolDefinition = {
   name: "Bash",
   description: `Executes a given bash command and returns its output.
 
-Each call starts in the session current working directory unless working_directory selects another authorized directory for that call. Shell state does not persist between calls. The shell environment is initialized from the user's profile.
+Each call starts in the session current working directory unless working_directory selects another directory for that call. Shell state does not persist between calls. The shell environment is initialized from the user's profile.
 
 IMPORTANT: Avoid using this tool to run \`find\`, \`grep\`, \`cat\`, \`head\`, \`tail\`, \`sed\`, or \`awk\` commands unless explicitly instructed or a dedicated tool cannot accomplish the task. Instead use:
 
@@ -204,13 +203,13 @@ export class BashExecutor {
 
   run(
     input: BashInput,
-    allowedDirectories: string[],
+    currentDirectory: string,
     signal: AbortSignal,
     hooks: BashHooks,
   ): Promise<BashResult> {
     const operation = this.#tail.then(async () => {
       if (signal.aborted) throw abortError("Bash execution aborted");
-      const workingDirectory = await resolveBashWorkingDirectory(input.workingDirectory, allowedDirectories);
+      const workingDirectory = await resolveBashWorkingDirectory(input.workingDirectory, currentDirectory);
       await hooks.onRunning(workingDirectory, { text: "RUNNING", appendElapsed: true });
       if (signal.aborted) throw abortError("Bash execution aborted");
       return executeBash(input, workingDirectory, signal, hooks.onOutput);
@@ -260,17 +259,12 @@ export function parseBashInput(input: Record<string, unknown>): BashInput {
   };
 }
 
-export async function resolveBashWorkingDirectory(requested: string | undefined, allowedDirectories: string[]): Promise<string> {
-  const defaultDirectory = allowedDirectories[0];
-  if (!defaultDirectory) throw new Error("No Bash working directory is configured");
-  const candidate = await realpath(requested
-    ? (isAbsolute(requested) ? requested : resolve(defaultDirectory, requested))
-    : defaultDirectory);
-  const canonicalAllowedDirectories = await Promise.all(allowedDirectories.map((directory) => realpath(directory)));
-  if (!isWithinAnyDirectory(candidate, canonicalAllowedDirectories)) {
-    throw new Error(`Working directory is outside the project and added directories: ${candidate}`);
-  }
-  return candidate;
+export async function resolveBashWorkingDirectory(requested: string | undefined, currentDirectory: string): Promise<string> {
+  if (!currentDirectory) throw new Error("No Bash working directory is configured");
+  const candidate = requested
+    ? (isAbsolute(requested) ? requested : resolve(currentDirectory, requested))
+    : currentDirectory;
+  return realpath(candidate);
 }
 
 /** Spawns the shared login shell both foreground Bash and background tasks run in. */

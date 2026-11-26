@@ -101,7 +101,7 @@ test("files_with_matches lists matching files newest first", async () => {
   const base = Date.now() / 1000 - 1_000;
   await utimes(join(directory, "older.txt"), base - 100, base - 100);
   await utimes(join(directory, "newer.txt"), base, base);
-  const result = await executeGrep(parseGrepInput({ pattern: "needle" }), [directory], directory, signal());
+  const result = await executeGrep(parseGrepInput({ pattern: "needle" }), directory, signal());
   assert.equal(result.resultText, "Found 2 files\nnewer.txt\nolder.txt");
   assert.equal(result.output, result.resultText);
   assert.equal(result.workingDirectory, directory);
@@ -110,7 +110,7 @@ test("files_with_matches lists matching files newest first", async () => {
 test("files_with_matches reports no files without matches", async () => {
   const directory = await fixture();
   await writeFile(join(directory, "empty.txt"), "nothing\n");
-  const result = await executeGrep(parseGrepInput({ pattern: "needle" }), [directory], directory, signal());
+  const result = await executeGrep(parseGrepInput({ pattern: "needle" }), directory, signal());
   assert.equal(result.resultText, "No files found");
 });
 
@@ -119,17 +119,17 @@ test("content mode shows line numbers, context, and relative paths", async () =>
   await writeFile(join(directory, "sample.txt"), "alpha\nbeta\nGAMMA\ndelta\n");
   const exact = await executeGrep(
     parseGrepInput({ pattern: "GAMMA", output_mode: "content" }),
-    [directory], directory, signal(),
+    directory, signal(),
   );
   assert.equal(exact.resultText, "sample.txt:3:GAMMA");
   const contextual = await executeGrep(
     parseGrepInput({ pattern: "GAMMA", output_mode: "content", "-C": 1 }),
-    [directory], directory, signal(),
+    directory, signal(),
   );
   assert.equal(contextual.resultText, "sample.txt-2-beta\nsample.txt:3:GAMMA\nsample.txt-4-delta");
   const caseInsensitive = await executeGrep(
     parseGrepInput({ pattern: "gamma", output_mode: "content", "-i": true }),
-    [directory], directory, signal(),
+    directory, signal(),
   );
   assert.equal(caseInsensitive.resultText, "sample.txt:3:GAMMA");
 });
@@ -139,7 +139,7 @@ test("single-file searches omit the path prefix", async () => {
   await writeFile(join(directory, "sample.txt"), "alpha\nbeta\nGAMMA\n");
   const result = await executeGrep(
     parseGrepInput({ pattern: "GAMMA", output_mode: "content", path: "sample.txt" }),
-    [directory], directory, signal(),
+    directory, signal(),
   );
   assert.equal(result.resultText, "3:GAMMA");
 });
@@ -155,17 +155,17 @@ test("glob and type filters restrict the search", async () => {
   await utimes(join(directory, "skip.txt"), base - 200, base - 200);
   const glob = await executeGrep(
     parseGrepInput({ pattern: "hit", glob: "*.ts" }),
-    [directory], directory, signal(),
+    directory, signal(),
   );
   assert.equal(glob.resultText, "Found 1 file\nkeep.ts");
   const braceGlob = await executeGrep(
     parseGrepInput({ pattern: "hit", glob: "*.{ts,md}" }),
-    [directory], directory, signal(),
+    directory, signal(),
   );
   assert.equal(braceGlob.resultText, "Found 2 files\nkeep.ts\nskip.md");
   const type = await executeGrep(
     parseGrepInput({ pattern: "hit", type: "ts" }),
-    [directory], directory, signal(),
+    directory, signal(),
   );
   assert.equal(type.resultText, "Found 1 file\nkeep.ts");
 });
@@ -176,20 +176,20 @@ test("count mode reports per-file counts and totals", async () => {
   await writeFile(join(directory, "two.txt"), "hit\n");
   const result = await executeGrep(
     parseGrepInput({ pattern: "hit", output_mode: "count" }),
-    [directory], directory, signal(),
+    directory, signal(),
   );
   assert.match(result.resultText, /one\.txt:2/);
   assert.match(result.resultText, /two\.txt:1/);
   assert.match(result.resultText, /Found 3 total occurrences across 2 files\.$/);
   const paginated = await executeGrep(
     parseGrepInput({ pattern: "hit", output_mode: "count", head_limit: 1 }),
-    [directory], directory, signal(),
+    directory, signal(),
   );
   assert.match(paginated.resultText, /Shown [12] occurrences? across 1 file with pagination = limit: 1\.$/);
   assert.doesNotMatch(paginated.resultText, /\btotal\b/i);
   const single = await executeGrep(
     parseGrepInput({ pattern: "hit", output_mode: "count" }),
-    [join(directory, "one.txt")], join(directory, "one.txt"), signal(),
+    join(directory, "one.txt"), signal(),
   );
   assert.equal(single.resultText, "2\n\nFound 2 total occurrences across 1 file.");
 });
@@ -218,7 +218,7 @@ test("normalizes invalid regular expression errors across search backends", asyn
     await assert.rejects(
       executeGrep(
         parseGrepInput({ pattern: "[", output_mode: "content" }),
-        [directory], directory, signal(), backend,
+        directory, signal(), backend,
       ),
       (error: unknown) => {
         assert.ok(error instanceof Error);
@@ -236,7 +236,7 @@ test("head_limit and offset paginate content and file results", async () => {
   await writeFile(join(directory, "lines.txt"), "hit 1\nhit 2\nhit 3\nhit 4\nhit 5\n");
   const limited = await executeGrep(
     parseGrepInput({ pattern: "hit", output_mode: "content", head_limit: 2 }),
-    [directory], directory, signal(),
+    directory, signal(),
   );
   assert.equal(
     limited.resultText,
@@ -244,7 +244,7 @@ test("head_limit and offset paginate content and file results", async () => {
   );
   const paged = await executeGrep(
     parseGrepInput({ pattern: "hit", output_mode: "content", head_limit: 2, offset: 2 }),
-    [directory], directory, signal(),
+    directory, signal(),
   );
   assert.equal(
     paged.resultText,
@@ -252,12 +252,12 @@ test("head_limit and offset paginate content and file results", async () => {
   );
   const tail = await executeGrep(
     parseGrepInput({ pattern: "hit", output_mode: "content", head_limit: 2, offset: 4 }),
-    [directory], directory, signal(),
+    directory, signal(),
   );
   assert.equal(tail.resultText, "lines.txt:5:hit 5\n\n[Showing results with pagination = offset: 4]");
   const beyond = await executeGrep(
     parseGrepInput({ pattern: "hit", output_mode: "content", head_limit: 2, offset: 10 }),
-    [directory], directory, signal(),
+    directory, signal(),
   );
   assert.equal(beyond.resultText, "No matches found");
 
@@ -269,7 +269,7 @@ test("head_limit and offset paginate content and file results", async () => {
   }
   const truncated = await executeGrep(
     parseGrepInput({ pattern: "hit", head_limit: 2 }),
-    [directory], directory, signal(),
+    directory, signal(),
   );
   assert.equal(truncated.resultText, "Found 2 files limit: 2\nfirst.txt\nsecond.txt");
 });
@@ -279,60 +279,63 @@ test("the default head limit is 250 and head_limit 0 is unlimited", async () => 
   await writeFile(join(directory, "lines.txt"), `${Array.from({ length: 260 }, (_, i) => `hit ${i + 1}`).join("\n")}\n`);
   const limited = await executeGrep(
     parseGrepInput({ pattern: "hit", output_mode: "content" }),
-    [directory], directory, signal(),
+    directory, signal(),
   );
   assert.equal(limited.resultText.split("\n").length, 252);
   assert.match(limited.resultText, /\[Showing results with pagination = limit: 250\]$/);
   const unlimited = await executeGrep(
     parseGrepInput({ pattern: "hit", output_mode: "content", head_limit: 0 }),
-    [directory], directory, signal(),
+    directory, signal(),
   );
   assert.equal(unlimited.resultText.split("\n").length, 260);
   assert.doesNotMatch(unlimited.resultText, /pagination/);
 });
 
-test("resolves relative paths and rejects missing or unauthorized paths", async () => {
+test("resolves relative paths and searches outside the working directory", async () => {
   const directory = await fixture();
   await mkdir(join(directory, "sub"));
   await writeFile(join(directory, "sub", "file.txt"), "needle\n");
   const relative = await executeGrep(
     parseGrepInput({ pattern: "needle", path: "sub" }),
-    [directory], directory, signal(),
+    directory, signal(),
   );
   assert.equal(relative.resultText, "Found 1 file\nsub/file.txt");
   const absolute = await executeGrep(
     parseGrepInput({ pattern: "needle", path: join(directory, "sub") }),
-    [directory], directory, signal(),
+    directory, signal(),
   );
   assert.equal(absolute.resultText, "Found 1 file\nsub/file.txt");
   await assert.rejects(
-    executeGrep(parseGrepInput({ pattern: "needle", path: "missing" }), [directory], directory, signal()),
+    executeGrep(parseGrepInput({ pattern: "needle", path: "missing" }), directory, signal()),
     /Path does not exist: missing/,
   );
-  await assert.rejects(
-    executeGrep(parseGrepInput({ pattern: "needle", path: tmpdir() }), [directory], directory, signal()),
-    /outside the project and added directories/,
+  const outside = await mkdtemp(join(tmpdir(), "amber-grep-outside-"));
+  await writeFile(join(outside, "outside.txt"), "needle\n");
+  const outsideGrep = await executeGrep(
+    parseGrepInput({ pattern: "needle", path: outside }),
+    directory, signal(),
   );
+  assert.equal(outsideGrep.resultText, `Found 1 file\n${join(outside, "outside.txt")}`);
 });
 
 test("multiline patterns span lines only with multiline enabled", async () => {
   const directory = await fixture();
   await writeFile(join(directory, "span.txt"), "start\nend\n");
   await assert.rejects(
-    executeGrep(parseGrepInput({ pattern: "start\\nend", output_mode: "content" }), [directory], directory, signal()),
+    executeGrep(parseGrepInput({ pattern: "start\\nend", output_mode: "content" }), directory, signal()),
     /multiline/,
   );
   if (await isRipgrepAvailable()) {
     const multiline = await executeGrep(
       parseGrepInput({ pattern: "start\\nend", output_mode: "content", multiline: true }),
-      [directory], directory, signal(),
+      directory, signal(),
     );
     assert.match(multiline.resultText, /span\.txt:1:start/);
   } else {
     await assert.rejects(
       executeGrep(
         parseGrepInput({ pattern: "start\\nend", output_mode: "content", multiline: true }),
-        [directory], directory, signal(),
+        directory, signal(),
       ),
       /multiline search requires ripgrep/,
     );
@@ -392,7 +395,7 @@ test("glob helpers flatten braces and path segments for grep", () => {
 test("an aborted signal rejects the search", async () => {
   const directory = await fixture();
   await assert.rejects(
-    executeGrep(parseGrepInput({ pattern: "needle" }), [directory], directory, AbortSignal.abort()),
+    executeGrep(parseGrepInput({ pattern: "needle" }), directory, AbortSignal.abort()),
     (error: unknown) => error instanceof Error && error.name === "AbortError",
   );
 });
@@ -415,14 +418,14 @@ test("returns readable matches plus a warning when a subdirectory is unreadable"
   await writeFile(join(directory, "visible.txt"), "needle\n");
   await chmod(locked, 0);
   try {
-    const files = await executeGrep(parseGrepInput({ pattern: "needle" }), [directory], directory, signal());
+    const files = await executeGrep(parseGrepInput({ pattern: "needle" }), directory, signal());
     assert.ok(files.resultText.includes("visible.txt"), files.resultText);
     assert.ok(!files.resultText.includes("secret.txt"), files.resultText);
     assert.match(files.resultText, /permission denied.*incomplete/i, files.resultText);
 
     const content = await executeGrep(
       parseGrepInput({ pattern: "needle", output_mode: "content" }),
-      [directory], directory, signal(),
+      directory, signal(),
     );
     assert.match(content.resultText, /visible\.txt:1:needle/, content.resultText);
     assert.match(content.resultText, /permission denied.*incomplete/i, content.resultText);
@@ -438,7 +441,7 @@ test("reports a warning even when nothing is readable", async () => {
   await writeFile(join(locked, "secret.txt"), "needle\n");
   await chmod(locked, 0);
   try {
-    const result = await executeGrep(parseGrepInput({ pattern: "needle" }), [directory], directory, signal());
+    const result = await executeGrep(parseGrepInput({ pattern: "needle" }), directory, signal());
     assert.match(result.resultText, /No files found/);
     assert.match(result.resultText, /permission denied.*incomplete/i, result.resultText);
   } finally {

@@ -76,10 +76,9 @@ export function parseGlobInput(input: Record<string, unknown>): GlobInput {
 
 async function resolveGlobSearchPath(
   requested: string | undefined,
-  allowedDirectories: string[],
   currentDirectory: string,
 ): Promise<string> {
-  const canonical = await resolveSearchPath(requested, allowedDirectories, currentDirectory);
+  const canonical = await resolveSearchPath(requested, currentDirectory);
   const info = await stat(canonical);
   if (!info.isDirectory()) throw new Error(`Glob path is not a directory: ${requested}`);
   return canonical;
@@ -87,14 +86,13 @@ async function resolveGlobSearchPath(
 
 export async function executeGlob(
   input: GlobInput,
-  allowedDirectories: string[],
   currentDirectory: string,
   signal?: AbortSignal,
   backend?: GlobBackend,
 ): Promise<GlobResult> {
   throwIfAborted(signal, "Glob execution aborted");
   if (!currentDirectory) throw new Error("No current working directory is configured");
-  const searchPath = await resolveGlobSearchPath(input.path, allowedDirectories, currentDirectory);
+  const searchPath = await resolveGlobSearchPath(input.path, currentDirectory);
   throwIfAborted(signal, "Glob execution aborted");
   const command: GlobBackend = backend ?? ((await isRipgrepAvailable()) ? "rg" : "grep");
   const args: string[] = [];

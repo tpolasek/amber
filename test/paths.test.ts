@@ -64,37 +64,34 @@ test("resolveSearchPath resolves a relative path against the current directory",
   const root = makeTempDir(t);
   mkdirSync(join(root, "sub"));
 
-  assert.equal(await resolveSearchPath("sub", [root], root), join(root, "sub"));
+  assert.equal(await resolveSearchPath("sub", root), join(root, "sub"));
 });
 
 test("resolveSearchPath resolves an absolute path", async (t) => {
   const root = makeTempDir(t);
   mkdirSync(join(root, "sub"));
 
-  assert.equal(await resolveSearchPath(join(root, "sub"), [root], root), join(root, "sub"));
+  assert.equal(await resolveSearchPath(join(root, "sub"), root), join(root, "sub"));
 });
 
 test("resolveSearchPath defaults to the current directory when requested is undefined", async (t) => {
   const root = makeTempDir(t);
 
-  assert.equal(await resolveSearchPath(undefined, [root], root), root);
+  assert.equal(await resolveSearchPath(undefined, root), root);
 });
 
 test("resolveSearchPath throws for a nonexistent path", async (t) => {
   const root = makeTempDir(t);
 
-  await assert.rejects(resolveSearchPath("missing", [root], root), /Path does not exist: missing/);
+  await assert.rejects(resolveSearchPath("missing", root), /Path does not exist: missing/);
 });
 
-test("resolveSearchPath rejects a path outside the allowed directories", async (t) => {
+test("resolveSearchPath accepts a path outside the working directory", async (t) => {
   const root = makeTempDir(t);
   const outside = makeTempDir(t);
   mkdirSync(join(outside, "sub"));
 
-  await assert.rejects(
-    resolveSearchPath(join(outside, "sub"), [root], root),
-    /outside the project and added directories/,
-  );
+  assert.equal(await resolveSearchPath(join(outside, "sub"), root), join(outside, "sub"));
 });
 
 test("resolveSearchPath expands a ~-relative path against HOME", async (t) => {
@@ -108,5 +105,5 @@ test("resolveSearchPath expands a ~-relative path against HOME", async (t) => {
     else process.env.HOME = originalHome;
   });
 
-  assert.equal(await resolveSearchPath("~/sub", [root], root), join(home, "sub"));
+  assert.equal(await resolveSearchPath("~/sub", root), join(home, "sub"));
 });

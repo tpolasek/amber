@@ -1,12 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
 import { chmod, mkdir, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
-import { isWithinDirectory } from "./paths.js";
+import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { createTwoFilesPatch, FILE_HEADERS_ONLY } from "diff";
 import { throwIfAborted } from "./abort-error.js";
-import { bashSpillDirectory } from "./bash-tool.js";
 import { MAX_IMAGE_BYTES, sniffImageMediaType } from "./message-images.js";
 import type { FileReadState, MessageImage, Session, ToolDefinition, ToolReadRange } from "./types.js";
 
@@ -20,7 +17,6 @@ const BLOCKED_DEVICE_PATHS = new Set([
 ]);
 const IMAGE_READ_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp"]);
 const UNSUPPORTED_READ_EXTENSIONS = new Set([".pdf", ".ipynb"]);
-const STATIC_READ_DIRECTORIES = [join(homedir(), ".amber", "plans"), bashSpillDirectory()];
 
 export const READ_TOOL: ToolDefinition = {
   name: "Read",
@@ -110,22 +106,21 @@ export function clearReadCache(session: Session): void {
 export async function executeFileTool(
   name: string,
   input: Record<string, unknown>,
-  allowedDirectories: string[],
   session: Session,
-  currentDirectory = allowedDirectories[0],
+  currentDirectory: string,
   signal?: AbortSignal,
   policy?: FileToolPolicy,
 ): Promise<FileToolResult> {
   throwIfAborted(signal, "File operation aborted");
   if (!currentDirectory) throw new Error("No current working directory is configured");
-  if (name === READ_TOOL.name) return readTextFile(input, allowedDirectories, currentDirectory, session, signal);
+  if (name === READ_TOOL.name) return readTextFile(input, currentDirectory, session, signal);
   if (name === WRITE_TOOL.name) {
     await assertMutationPolicy(input.file_path, currentDirectory, policy);
-    return writeTextFile(input, allowedDirectories, currentDirectory, session);
+    return writeTextFile(input, currentDirectory, session);
   }
   if (name === EDIT_TOOL.name) {
     await assertMutationPolicy(input.file_path, currentDirectory, policy);
-    return editTextFile(input, allowedDirectories, currentDirectory, session);
+    return editTextFile(input, currentDirectory, session);
   }
   throw new Error(`Unknown file tool: ${name}`);
 }
@@ -165,7 +160,6 @@ async function canonicalProspectivePath(filePath: string): Promise<string> {
 
 async function readTextFile(
   input: Record<string, unknown>,
-  allowedDirectories: string[],
   currentDirectory: string,
   session: Session,
   signal?: AbortSignal,
@@ -173,11 +167,11 @@ async function readTextFile(
   const requestedPath = resolvedFilePath(input.file_path, currentDirectory);
   const force = optionalBoolean(input.force, "Read force");
   if (IMAGE_READ_EXTENSIONS.has(extname(requestedPath).toLowerCase())) {
-    return readImageFile(requestedPath, allowedDirectories, session, force, signal);
+    return readImageFile(requestedPath, session, force, signal);
   }
   assertSupportedTextPath(requestedPath, "read");
   if (isBlockedDevice(requestedPath)) throw new Error(`Cannot read '${requestedPath}': this device file would block or produce infinite output.`);
-  const filePath = await resolveExistingPath(requestedPath, [...new Set([...allowedDirectories, ...STATIC_READ_DIRECTORIES])]);
+  const filePath = await realpath(requestedPath);
   throwIfAborted(signal, "File operation aborted");
   const metadata = await stat(filePath);
   throwIfAborted(signal, "File operation aborted");
@@ -255,13 +249,12 @@ function refreshCachedMetadata(
 /** Reads an image file and returns its bytes as a real image on the tool result. */
 async function readImageFile(
   requestedPath: string,
-  allowedDirectories: string[],
   session: Session,
   force: boolean,
   signal?: AbortSignal,
 ): Promise<FileToolResult> {
   if (isBlockedDevice(requestedPath)) throw new Error(`Cannot read '${requestedPath}': this device file would block or produce infinite output.`);
-  const filePath = await resolveExistingPath(requestedPath, [...new Set([...allowedDirectories, ...STATIC_READ_DIRECTORIES])]);
+  const filePath = await realpath(requestedPath);
   throwIfAborted(signal, "File operation aborted");
   const metadata = await stat(filePath);
   if (!metadata.isFile()) throw new Error(`Read only supports files, not directories: ${filePath}`);
@@ -299,14 +292,13 @@ function formatKibibytes(bytes: number): string {
 
 async function writeTextFile(
   input: Record<string, unknown>,
-  allowedDirectories: string[],
   currentDirectory: string,
   session: Session,
 ): Promise<FileToolResult> {
   const requestedPath = resolvedFilePath(input.file_path, currentDirectory);
   assertSupportedTextPath(requestedPath, "write");
   if (typeof input.content !== "string") throw new Error("Write requires string content");
-  const { filePath, existing } = await resolveWritePath(requestedPath, allowedDirectories);
+  const { filePath, existing } = await resolveWritePath(requestedPath);
   let oldBuffer: Buffer | undefined;
   if (existing) {
     if (!(await stat(filePath)).isFile()) throw new Error(`Write only supports files: ${filePath}`);
@@ -327,7 +319,6 @@ async function writeTextFile(
 
 async function editTextFile(
   input: Record<string, unknown>,
-  allowedDirectories: string[],
   currentDirectory: string,
   session: Session,
 ): Promise<FileToolResult> {
@@ -338,7 +329,7 @@ async function editTextFile(
   }
   if (input.old_string === input.new_string) throw new Error("No changes to make: old_string and new_string are exactly the same.");
   if (input.replace_all !== undefined && typeof input.replace_all !== "boolean") throw new Error("Edit replace_all must be a boolean");
-  const resolved = await resolveWritePath(requestedPath, allowedDirectories);
+  const resolved = await resolveWritePath(requestedPath);
   const filePath = resolved.filePath;
   if (!resolved.existing) {
     if (input.old_string !== "") throw new Error(`File does not exist: ${filePath}`);
@@ -503,15 +494,10 @@ function mergeReadRanges(ranges: Array<{ startLine: number; endLine: number }>):
   return merged;
 }
 
-async function resolveExistingPath(filePath: string, allowedDirectories: string[]): Promise<string> {
-  const canonical = await realpath(filePath);
-  assertAllowed(canonical, allowedDirectories);
-  return canonical;
-}
-
-async function resolveWritePath(filePath: string, allowedDirectories: string[]): Promise<{ filePath: string; existing: boolean }> {
+/** Resolves a prospective write target: canonicalizes the file, or its nearest existing ancestor. */
+async function resolveWritePath(filePath: string): Promise<{ filePath: string; existing: boolean }> {
   try {
-    return { filePath: await resolveExistingPath(filePath, allowedDirectories), existing: true };
+    return { filePath: await realpath(filePath), existing: true };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     let existingAncestor = filePath;
@@ -519,9 +505,7 @@ async function resolveWritePath(filePath: string, allowedDirectories: string[]):
     while (true) {
       try {
         const canonicalAncestor = await realpath(existingAncestor);
-        const resolvedPath = join(canonicalAncestor, ...missingParts);
-        assertAllowed(resolvedPath, allowedDirectories);
-        return { filePath: resolvedPath, existing: false };
+        return { filePath: join(canonicalAncestor, ...missingParts), existing: false };
       } catch (ancestorError) {
         if ((ancestorError as NodeJS.ErrnoException).code !== "ENOENT") throw ancestorError;
         const parent = dirname(existingAncestor);
@@ -531,15 +515,6 @@ async function resolveWritePath(filePath: string, allowedDirectories: string[]):
       }
     }
   }
-}
-
-function assertAllowed(filePath: string, allowedDirectories: string[]): void {
-  const allowed = allowedDirectories.some((directory) => isWithinDirectory(filePath, canonicalRoot(directory)));
-  if (!allowed) throw new Error(`File is outside the project and added directories: ${filePath}`);
-}
-
-function canonicalRoot(directory: string): string {
-  try { return realpathSync(directory); } catch { return directory; }
 }
 
 function resolvedFilePath(value: unknown, currentDirectory: string): string {

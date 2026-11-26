@@ -8,10 +8,6 @@ export function isWithinDirectory(path: string, directory: string): boolean {
   return child === "" || (!child.startsWith("..") && !isAbsolute(child));
 }
 
-export function isWithinAnyDirectory(path: string, directories: string[]): boolean {
-  return directories.some((directory) => isWithinDirectory(path, directory));
-}
-
 export function joinHome(requested: string): string {
   return requested === "~" ? homedir() : resolve(homedir(), requested.slice(2));
 }
@@ -26,11 +22,10 @@ export function toRelativePath(filePath: string, currentDirectory: string): stri
 /**
  * Canonicalizes a requested search path for the Glob/Grep tools: `~`-relative
  * paths expand, relative paths resolve against `currentDirectory`, and the
- * result must exist and stay inside the allowed directories.
+ * result must exist.
  */
 export async function resolveSearchPath(
   requested: string | undefined,
-  allowedDirectories: string[],
   currentDirectory: string,
 ): Promise<string> {
   const expanded = requested === "~" || requested?.startsWith("~/")
@@ -39,15 +34,8 @@ export async function resolveSearchPath(
   const candidate = !expanded
     ? currentDirectory
     : isAbsolute(expanded) ? expanded : resolve(currentDirectory, expanded);
-  const canonical = await realpath(candidate).catch((error: NodeJS.ErrnoException) => {
+  return realpath(candidate).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") throw new Error(`Path does not exist: ${requested}`);
     throw error;
   });
-  const canonicalAllowed = await Promise.all(
-    allowedDirectories.map((directory) => realpath(directory).catch(() => directory)),
-  );
-  if (!isWithinAnyDirectory(canonical, canonicalAllowed)) {
-    throw new Error(`Search path is outside the project and added directories: ${canonical}`);
-  }
-  return canonical;
 }

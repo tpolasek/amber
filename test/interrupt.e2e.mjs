@@ -645,7 +645,7 @@ async function runQueuedCommandScenario(mock, amber) {
   check("dispatched command applied its command behavior", snapshot.session.title === "queued-title", snapshot.session.title);
 }
 
-/** /remove-dir drops an added root and resets a cwd that lived inside it. */
+/** /remove-dir drops an added root; the cwd itself is unrestricted and stays put. */
 async function runRemoveDirScenario(mock, amber) {
   console.log("\n== remove-dir command");
   mock.reset();
@@ -687,19 +687,21 @@ async function runRemoveDirScenario(mock, amber) {
 
   const removeOther = await post(`/remove-dir ${rootB}`);
   check("removing a non-cwd root leaves the cwd alone",
-    removeOther.status === 200 && removeOther.body.cwdChanged === false
+    removeOther.status === 200
       && removeOther.body.session?.cwd === rootA && removeOther.body.session?.directories?.length === 1,
     JSON.stringify(removeOther));
 
   const removeCwd = await post(`/remove-dir ${rootA}`);
-  check("removing the cwd root resets the cwd to the project root",
-    removeCwd.status === 200 && removeCwd.body.cwdChanged === true
-      && removeCwd.body.session?.cwd === config.workspaceRoot
+  check("removing the cwd root leaves the cwd in place",
+    removeCwd.status === 200
+      && removeCwd.body.session?.cwd === rootA
       && removeCwd.body.session?.directories === undefined,
     JSON.stringify({ cwd: removeCwd.body.session?.cwd, directories: removeCwd.body.session?.directories }));
 
   const outside = await post(`/cwd ${rootA}`);
-  check("a removed root is no longer an allowed cwd", outside.status === 400, JSON.stringify(outside));
+  check("the cwd can be set to any directory, including a removed root",
+    outside.status === 200 && outside.body.session?.cwd === rootA,
+    JSON.stringify(outside));
   const again = await post(`/remove-dir ${rootA}`);
   check("removing an already-removed root fails", again.status === 400, JSON.stringify(again));
 }

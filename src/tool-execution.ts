@@ -29,7 +29,6 @@ export interface RegularToolContext {
   session: Session;
   sessionId: string;
   signal: AbortSignal;
-  allowedDirectories: string[];
   currentDirectory: string;
   backgroundTasks: BackgroundTaskManager;
   backgroundAgentTasks: BackgroundAgentSource;
@@ -81,7 +80,6 @@ export async function executeRegularTool(call: ToolCall, context: RegularToolCon
     } else if (call.name === GREP_TOOL.name) {
       const result = await executeGrep(
         parseGrepInput(call.input),
-        context.allowedDirectories,
         context.currentDirectory,
         context.signal,
       );
@@ -92,7 +90,6 @@ export async function executeRegularTool(call: ToolCall, context: RegularToolCon
     } else if (call.name === GLOB_TOOL.name) {
       const result = await executeGlob(
         parseGlobInput(call.input),
-        context.allowedDirectories,
         context.currentDirectory,
         context.signal,
       );

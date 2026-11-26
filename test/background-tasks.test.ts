@@ -50,7 +50,7 @@ test("background Bash returns immediately and TaskOutput preserves stdout and st
     description: "Emit task output",
     timeoutMs: 2_000,
     runInBackground: true,
-  }, [directory]);
+  }, directory);
 
   assert.match(task.id, /^b[0-9a-z]{8}$/);
   assert.equal(task.status, "running");
@@ -81,7 +81,7 @@ test("TaskOutput times out without stopping a task", async () => {
   const manager = new BackgroundTaskManager();
   const task = await manager.start("session-one", {
     command: "sleep 0.2; printf done", timeoutMs: 2_000, runInBackground: true,
-  }, [directory]);
+  }, directory);
   const result = await manager.output("session-one", task.id, true, 10);
   assert.equal(result.retrievalStatus, "timeout");
   assert.equal(result.task.status, "running");
@@ -94,7 +94,7 @@ test("aborting a TaskOutput wait leaves the background command running", async (
   const manager = new BackgroundTaskManager();
   const task = await manager.start("session-one", {
     command: "sleep 0.15; printf survived", timeoutMs: 2_000, runInBackground: true,
-  }, [directory]);
+  }, directory);
   const controller = new AbortController();
   const waiting = manager.output("session-one", task.id, true, 2_000, controller.signal);
   controller.abort();
@@ -110,7 +110,7 @@ test("background Bash applies its timeout without blocking TaskOutput", async ()
   const manager = new BackgroundTaskManager();
   const task = await manager.start("session-one", {
     command: "sleep 5", timeoutMs: 100, runInBackground: true,
-  }, [directory]);
+  }, directory);
   const completed = await manager.output("session-one", task.id, true, 2_000);
   assert.equal(completed.retrievalStatus, "success");
   assert.equal(completed.task.status, "timed_out");
@@ -125,7 +125,7 @@ test("an aborted session cannot start a background Bash process", async () => {
   await assert.rejects(
     manager.start("session-one", {
       command: "sleep 5", timeoutMs: 10_000, runInBackground: true,
-    }, [directory], controller.signal),
+    }, directory, controller.signal),
     { name: "AbortError" },
   );
   assert.deepEqual(manager.list("session-one"), []);
@@ -136,7 +136,7 @@ test("TaskStop kills a task and task IDs cannot cross sessions", async () => {
   const manager = new BackgroundTaskManager();
   const task = await manager.start("session-one", {
     command: "sleep 5", timeoutMs: 10_000, runInBackground: true,
-  }, [directory]);
+  }, directory);
 
   assert.equal(manager.get("session-two", task.id), null);
   await assert.rejects(
@@ -154,18 +154,18 @@ test("task listing includes only active tasks for the session, newest first", as
   const manager = new BackgroundTaskManager();
   const first = await manager.start("session-one", {
     command: "sleep 5", description: "First task", timeoutMs: 10_000, runInBackground: true,
-  }, [directory]);
+  }, directory);
   await new Promise((resolve) => setTimeout(resolve, 5));
   const second = await manager.start("session-one", {
     command: "sleep 5", description: "Second task", timeoutMs: 10_000, runInBackground: true,
-  }, [directory]);
+  }, directory);
   const completed = await manager.start("session-one", {
     command: "printf done", timeoutMs: 2_000, runInBackground: true,
-  }, [directory]);
+  }, directory);
   await manager.output("session-one", completed.id, true, 2_000);
   const otherSession = await manager.start("session-two", {
     command: "sleep 5", timeoutMs: 10_000, runInBackground: true,
-  }, [directory]);
+  }, directory);
 
   assert.deepEqual(manager.list("session-one").map((task) => task.id), [second.id, first.id]);
   assert.equal(manager.list("session-one").some((task) => task.id === completed.id), false);
@@ -324,7 +324,7 @@ test("spills truncated background output and exposes the spill path via TaskOutp
     command: `seq 1 ${MAX_OUTPUT_CHARACTERS + 500}`,
     timeoutMs: 5_000,
     runInBackground: true,
-  }, [directory]);
+  }, directory);
   const result = await executeTaskOutput(manager, NO_AGENTS, "session-one", {
     taskId: task.id, block: true, timeoutMs: 5_000,
   });

@@ -50,11 +50,11 @@ export class BackgroundTaskManager {
   async start(
     sessionId: string,
     input: BashInput,
-    allowedDirectories: string[],
+    currentDirectory: string,
     signal?: AbortSignal,
   ): Promise<BackgroundTask> {
     if (signal?.aborted) throw abortError("Background Bash aborted");
-    const workingDirectory = await resolveBashWorkingDirectory(input.workingDirectory, allowedDirectories);
+    const workingDirectory = await resolveBashWorkingDirectory(input.workingDirectory, currentDirectory);
     if (signal?.aborted) throw abortError("Background Bash aborted");
     const id = generateTaskId();
     const startedAt = new Date();

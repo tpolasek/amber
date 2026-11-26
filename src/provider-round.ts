@@ -1,4 +1,4 @@
-import type { LlmProvider, Message, ProviderMessage, Session, StreamOptions, TokenUsage, ToolCall } from "./types.js";
+import type { LlmProvider, Message, ProviderMessage, Session, StreamEvent, StreamOptions, TokenUsage, ToolCall } from "./types.js";
 
 export interface ProviderRoundOptions {
   provider: LlmProvider;
@@ -12,6 +12,46 @@ export interface ProviderRoundOptions {
   onStopReason: (reason: string) => void;
 }
 
+/** Total attempts for a connection-level failure before the stream delivers anything. */
+const CONNECT_ATTEMPTS = 3;
+
+function isConnectFailure(error: unknown): boolean {
+  // Node's fetch wraps every connection-level failure (DNS, TCP, TLS) in
+  // TypeError("fetch failed"); errors after the response headers surface elsewhere.
+  return error instanceof TypeError && error.message === "fetch failed";
+}
+
+function delay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const abort = () => { clearTimeout(timer); resolve(); };
+    const timer = setTimeout(() => { signal.removeEventListener("abort", abort); resolve(); }, ms);
+    signal.addEventListener("abort", abort, { once: true });
+  });
+}
+
+async function* streamWithConnectRetry(
+  provider: LlmProvider,
+  history: ProviderMessage[],
+  signal: AbortSignal,
+  options: StreamOptions,
+): AsyncGenerator<StreamEvent> {
+  for (let attempt = 1; ; attempt++) {
+    let delivered = false;
+    try {
+      for await (const event of provider.stream(history, signal, options)) {
+        delivered = true;
+        yield event;
+      }
+      return;
+    } catch (error) {
+      // Only a failure before anything reached the consumer is safe to retry:
+      // once events are out, a repeat request could double-bill or duplicate.
+      if (delivered || attempt >= CONNECT_ATTEMPTS || signal.aborted || !isConnectFailure(error)) throw error;
+    }
+    await delay(500 * attempt, signal);
+  }
+}
+
 export async function collectProviderRound(options: ProviderRoundOptions): Promise<{
   toolDrafts: Map<number, { call: ToolCall; inputJson: string }>;
   stopReason: string;
@@ -20,7 +60,7 @@ export async function collectProviderRound(options: ProviderRoundOptions): Promi
   const toolDrafts = new Map<number, { call: ToolCall; inputJson: string }>();
   let usage: Partial<TokenUsage> = {};
   let stopReason = "";
-  for await (const event of provider.stream(history, signal, streamOptions)) {
+  for await (const event of streamWithConnectRetry(provider, history, signal, streamOptions)) {
     if (event.type === "delta") {
       assistantMessage.content += event.text;
       emit("delta", { text: event.text });

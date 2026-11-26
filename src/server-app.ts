@@ -9,7 +9,6 @@ import { listenErrorMessage } from "./cli.js";
 import { throwIfAborted } from "./abort-error.js";
 import { readServerSentEvents } from "./sse.js";
 import { logServerError } from "./server-log.js";
-import { isWithinDirectory } from "./paths.js";
 import { builtInCommand } from "./built-in-commands.js";
 import {
   addMarketplace,
@@ -145,6 +144,7 @@ import type { LlmProvider, ThinkingLevel, ToolDefinition } from "./types.js";
 import type { Message, MessageImage, Session, SessionInvokedSkill, ToolCall } from "./types.js";
 import { MAX_MESSAGE_BODY_BYTES, parseMessageImages, providerImageLimitError } from "./message-images.js";
 import { parseThinkingLevel } from "./thinking-level.js";
+import { errorMessage } from "./errors.js";
 
 const sourceDirectory = dirname(fileURLToPath(import.meta.url));
 const projectRoot = resolve(sourceDirectory, "../..");
@@ -824,7 +824,7 @@ if (method === "GET" && gitMatch?.[1]) {
   try {
     const result = await new BashExecutor().run(
       { command: `git ${gitCommand}`, timeoutMs: 30_000 },
-      sessionDirectories(session),
+      sessionWorkingDirectory(session),
       controller.signal,
       { onRunning: () => undefined, onOutput: () => undefined },
     );
@@ -1195,8 +1195,7 @@ async function streamMessage(request: IncomingMessage, response: ServerResponse,
   };
   let stopReason = "";
   try {
-    let allowedDirectories = sessionDirectories(session);
-    const currentDirectory = sessionWorkingDirectory(session);
+    let currentDirectory = sessionWorkingDirectory(session);
     await captureSessionInstructions(session, currentDirectory);
     if (!session.chatMode) await announceSkillCatalog(session, assistantMessage, currentDirectory);
     const toolLoopTracker = new ToolLoopTracker();
@@ -1329,10 +1328,9 @@ async function streamMessage(request: IncomingMessage, response: ServerResponse,
       let endTurnAfterToolResult = false;
       for (const call of orderedCalls) {
         throwIfSessionAborted(controller.signal);
-        // Non-blocking /add-dir and /remove-dir commands mutate the live session
-        // while this run is active, so each newly-started tool sees the latest
-        // allowed roots.
-        allowedDirectories = sessionDirectories(session);
+        // A first /add-dir can change the session cwd while this run is active,
+        // so each newly-started tool sees the latest working directory.
+        currentDirectory = sessionWorkingDirectory(session);
         let resultText = call.output;
         let resultBlocks: Array<{ type: "text"; text: string }> | undefined;
         let resultImages: MessageImage[] | undefined;
@@ -1368,7 +1366,6 @@ async function streamMessage(request: IncomingMessage, response: ServerResponse,
                 await ensurePlanFile(filePath);
                 session.planMode = { active: true, planFilePath: filePath };
                 session.chatMode = false;
-                allowedDirectories = sessionDirectories(session);
                 emit("plan_mode_state", { planMode: session.planMode });
                 call.status = "complete";
                 call.output = "";
@@ -1416,7 +1413,6 @@ async function streamMessage(request: IncomingMessage, response: ServerResponse,
               const decision = await decisionPromise;
               if (decision.approved && !decision.newSession) {
                 session.planMode.active = false;
-                allowedDirectories = sessionDirectories(session);
                 emit("plan_mode_state", { planMode: session.planMode });
                 call.status = "complete";
                 call.output = "";
@@ -1424,7 +1420,6 @@ async function streamMessage(request: IncomingMessage, response: ServerResponse,
                 resultText = formatExitPlanModeApprovedResult(plan);
               } else if (decision.newSession) {
                 session.planMode.active = false;
-                allowedDirectories = sessionDirectories(session);
                 const planBanner: Message = {
                   id: randomUUID(),
                   role: "assistant",
@@ -1504,7 +1499,7 @@ async function streamMessage(request: IncomingMessage, response: ServerResponse,
                 call.statusDisplay = { text: "STARTING", appendElapsed: true };
                 emit("tool_update", { messageId: assistantMessage.id, toolCall: call });
                 await store.updateMessage(session, assistantMessage);
-                const task = await backgroundTasks.start(sessionId, input, allowedDirectories, controller.signal);
+                const task = await backgroundTasks.start(sessionId, input, currentDirectory, controller.signal);
                 const message = `Command running in background with ID: ${task.id}. Use TaskOutput to read its output and status; a task notification with the result is delivered when it completes.`;
                 call.status = "complete";
                 call.output = message;
@@ -1516,7 +1511,7 @@ async function streamMessage(request: IncomingMessage, response: ServerResponse,
                 call.completedAt = new Date().toISOString();
                 resultText = message;
               } else {
-                const result = await bashExecutor.run(input, allowedDirectories, controller.signal, {
+                const result = await bashExecutor.run(input, currentDirectory, controller.signal, {
                   onRunning: async (workingDirectory, statusDisplay) => {
                     call.status = "running";
                     call.startedAt = new Date().toISOString();
@@ -1556,7 +1551,6 @@ async function streamMessage(request: IncomingMessage, response: ServerResponse,
               session,
               sessionId,
               signal: controller.signal,
-              allowedDirectories,
               currentDirectory,
               backgroundTasks,
               backgroundAgentTasks,
@@ -1612,7 +1606,6 @@ async function streamMessage(request: IncomingMessage, response: ServerResponse,
               const result = await executeFileTool(
                 call.name,
                 call.input,
-                allowedDirectories,
                 session,
                 currentDirectory,
                 controller.signal,
@@ -1858,6 +1851,9 @@ async function streamMessage(request: IncomingMessage, response: ServerResponse,
     // A tool-output checkpoint may still be queued when an abort arrives.
     await snapshotSave;
     const manuallyStopped = manuallyAbortedSessions.delete(sessionId);
+    if (error instanceof Error && error.name !== "AbortError") {
+      logServerError(`amber: session ${sessionId} run failed`, error);
+    }
     if (assistantMessage.status === "streaming") {
       assistantMessage.status = "error";
       if (!assistantMessage.content) {
@@ -1937,14 +1933,6 @@ async function stopAutomaticSessionName(sessionId: string): Promise<void> {
 
 function createAssistantMessage(createdAt = new Date().toISOString()): Message {
   return { id: randomUUID(), role: "assistant", content: "", createdAt, status: "streaming" };
-}
-
-function sessionDirectories(session: Session): string[] {
-  return [...new Set([
-    sessionWorkingDirectory(session),
-    ...sessionDirectoryRoots(session),
-    ...(session.planMode?.active ? [dirname(session.planMode.planFilePath)] : []),
-  ])];
 }
 
 /** Skills visible to a session, rediscovered so additions take effect immediately. */
@@ -2060,12 +2048,7 @@ function sessionDirectoryRoots(session: Session): string[] {
 }
 
 function sessionWorkingDirectory(session: Session): string {
-  const roots = sessionDirectoryRoots(session);
-  return session.cwd && directoryAllowed(session.cwd, roots) ? session.cwd : workspaceRoot;
-}
-
-function directoryAllowed(directory: string, roots: string[]): boolean {
-  return roots.some((root) => isWithinDirectory(directory, root));
+  return session.cwd ?? workspaceRoot;
 }
 
 function sessionContextTokens(session: Session): number {
@@ -2465,7 +2448,7 @@ async function listDirectoryCompletions(response: ServerResponse, sessionId: str
   const currentDirectory = sessionWorkingDirectory(session);
   if (command === "file") {
     return json(response, 200, {
-      directories: await completeFiles(fragment, currentDirectory, sessionDirectoryRoots(session)),
+      directories: await completeFiles(fragment, currentDirectory),
     });
   }
   if (command === "cwd" && fragment === "") {
@@ -2479,11 +2462,7 @@ async function listDirectoryCompletions(response: ServerResponse, sessionId: str
       .map((root) => ({ value: root, absolutePath: root }));
     return json(response, 200, { directories });
   }
-  const directories = await completeDirectories(
-    fragment,
-    command === "cwd" ? currentDirectory : workspaceRoot,
-    command === "cwd" ? sessionDirectoryRoots(session) : undefined,
-  );
+  const directories = await completeDirectories(fragment, command === "cwd" ? currentDirectory : workspaceRoot);
   json(response, 200, { directories });
 }
 
@@ -2655,11 +2634,8 @@ async function executeCommand(request: IncomingMessage, response: ServerResponse
     }
     directories.splice(index, 1);
     if (directories.length === 0) delete session.directories;
-    // A cwd inside the removed root is no longer allowed; fall back to the project root.
-    const cwdChanged = session.cwd !== undefined && !directoryAllowed(session.cwd, sessionDirectoryRoots(session));
-    if (cwdChanged) session.cwd = workspaceRoot;
     await store.saveMeta(session);
-    return json(response, 200, { command: "remove-dir", directory, cwdChanged, ...pagedSessionPayload(session) });
+    return json(response, 200, { command: "remove-dir", directory, ...pagedSessionPayload(session) });
   }
 
   if (command === "/cwd") {
@@ -2669,9 +2645,6 @@ async function executeCommand(request: IncomingMessage, response: ServerResponse
       const expanded = expandHomePath(argument);
       const directory = await realpath(resolve(currentDirectory, expanded));
       if (!(await stat(directory)).isDirectory()) { json(response, 400, { error: `Not a directory: ${directory}` }); return; }
-      if (!directoryAllowed(directory, sessionDirectoryRoots(session))) {
-        return json(response, 400, { error: `Directory is not in the project or an /add-dir root: ${directory}` });
-      }
       session.cwd = directory;
       await store.saveMeta(session);
       return json(response, 200, { command: "cwd", directory, ...pagedSessionPayload(session) });
@@ -3291,10 +3264,6 @@ async function resolveBuildVersion(): Promise<string> {
     // No recorded build version (e.g. compiled directly with tsc).
   }
   return "dev";
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : "Unknown provider error";
 }
 
 /** Prefix of every synthetic "the response did not finish" message content. */

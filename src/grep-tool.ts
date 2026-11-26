@@ -30,7 +30,7 @@ export const GREP_TOOL: ToolDefinition = {
     "A powerful search tool built on ripgrep",
     "",
     "  Usage:",
-    "  - Prefer Grep to `grep` or `rg` in Bash. It applies Amber's directory boundaries and output limits.",
+    "  - Prefer Grep to `grep` or `rg` in Bash. It applies consistent output limits.",
     '  - Supports full regex syntax (e.g., "log.*Error", "function\\s+\\w+")',
     '  - Filter files with glob parameter (e.g., "*.js", "**/*.tsx") or type parameter (e.g., "js", "py", "rust")',
     '  - Output modes keep mode-specific wrappers: "content" returns matching/context lines; "files_with_matches" returns a "Found N files" header followed by one path per line (default); "count" returns one path:count row per file followed by a blank line and a summary',
@@ -476,14 +476,13 @@ function plural(count: number, singular: string, pluralForm = `${singular}s`): s
 
 export async function executeGrep(
   input: GrepInput,
-  allowedDirectories: string[],
   currentDirectory: string,
   signal?: AbortSignal,
   backend?: GrepBackend,
 ): Promise<GrepResult> {
   throwIfGrepAborted(signal);
   if (!currentDirectory) throw new Error("No current working directory is configured");
-  const searchPath = await resolveSearchPath(input.path, allowedDirectories, currentDirectory);
+  const searchPath = await resolveSearchPath(input.path, currentDirectory);
   throwIfGrepAborted(signal);
   const command: GrepBackend = backend ?? ((await isRipgrepAvailable()) ? "rg" : "grep");
   if (command === "grep") {

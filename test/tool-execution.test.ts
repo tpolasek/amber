@@ -17,7 +17,6 @@ function fixture() {
     session,
     sessionId: session.id,
     signal: new AbortController().signal,
-    allowedDirectories: [process.cwd()],
     currentDirectory: process.cwd(),
     backgroundTasks: new BackgroundTaskManager(),
     backgroundAgentTasks: { task: async () => null },

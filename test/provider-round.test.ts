@@ -82,3 +82,69 @@ test("marks malformed tool input as a tool error", async () => {
   assert.equal(round.toolDrafts.get(0)?.call.status, "error");
   assert.match(round.toolDrafts.get(0)?.call.output ?? "", /Tool input must be an object/);
 });
+
+function connectFailure(): TypeError {
+  return Object.assign(new TypeError("fetch failed"), {
+    cause: new Error("getaddrinfo ENOTFOUND api.example.test"),
+  });
+}
+
+function scriptedFixture(attempts: Array<StreamEvent[] | Error>) {
+  const fx = fixture([]);
+  let attempt = 0;
+  fx.options.provider = {
+    ...fx.options.provider,
+    async *stream() {
+      const script = attempts[Math.min(attempt, attempts.length - 1)]!;
+      attempt += 1;
+      if (script instanceof Error) throw script;
+      for (const event of script) yield event;
+    },
+  };
+  return { ...fx, attempts: () => attempt };
+}
+
+test("retries a connection failure that hits before the stream delivers", async () => {
+  const fx = scriptedFixture([
+    connectFailure(),
+    [{ type: "delta", text: "recovered" }, { type: "done", stopReason: "end_turn" }],
+  ]);
+
+  const round = await collectProviderRound(fx.options);
+
+  assert.equal(fx.attempts(), 2);
+  assert.equal(fx.assistantMessage.content, "recovered");
+  assert.equal(fx.assistantMessage.status, "complete");
+  assert.equal(round.stopReason, "end_turn");
+});
+
+test("gives up after repeated connection failures", async () => {
+  const fx = scriptedFixture([connectFailure()]);
+
+  await assert.rejects(collectProviderRound(fx.options), /fetch failed/);
+  assert.equal(fx.attempts(), 3);
+});
+
+test("does not retry once the stream has delivered events", async () => {
+  const fx = fixture([]);
+  let attempt = 0;
+  fx.options.provider = {
+    ...fx.options.provider,
+    async *stream() {
+      attempt += 1;
+      yield { type: "delta", text: "partial" };
+      throw connectFailure();
+    },
+  };
+
+  await assert.rejects(collectProviderRound(fx.options), /fetch failed/);
+  assert.equal(attempt, 1);
+  assert.equal(fx.assistantMessage.content, "partial");
+});
+
+test("does not retry non-connection provider errors", async () => {
+  const fx = scriptedFixture([new Error("Anthropic request failed (500): boom")]);
+
+  await assert.rejects(collectProviderRound(fx.options), /500/);
+  assert.equal(fx.attempts(), 1);
+});

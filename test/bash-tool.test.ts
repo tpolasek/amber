@@ -67,7 +67,7 @@ test("preserves stdout and stderr arrival order", async () => {
       command: "printf 'out-1\\n'; sleep 0.05; printf 'err-1\\n' >&2; sleep 0.05; printf 'out-2\\n'",
       timeoutMs: 2_000,
     },
-    [directory],
+    directory,
     new AbortController().signal,
     { onRunning: () => undefined, onOutput: () => undefined },
   );
@@ -75,7 +75,7 @@ test("preserves stdout and stderr arrival order", async () => {
   assert.equal(output.resultText, "out-1\nerr-1\nout-2");
 });
 
-test("runs Bash in an allowed directory and captures output", async () => {
+test("runs Bash in the working directory and captures output", async () => {
   const directory = await mkdtemp(join(tmpdir(), "amber-bash-"));
   const canonicalDirectory = await realpath(directory);
   const executor = new BashExecutor();
@@ -84,7 +84,7 @@ test("runs Bash in an allowed directory and captures output", async () => {
   let streamed = "";
   const result = await executor.run(
     { command: "printf amber", timeoutMs: 2_000 },
-    [directory],
+    directory,
     new AbortController().signal,
     {
       onRunning: (cwd, status) => { runningDirectory = cwd; runningStatus = status; },
@@ -108,18 +108,18 @@ test("formats failing Bash results like Claude Code", async () => {
   const hooks = { onRunning: () => undefined, onOutput: () => undefined };
 
   const bare = await executor.run(
-    { command: "exit 7", timeoutMs: 2_000 }, [directory], new AbortController().signal, hooks,
+    { command: "exit 7", timeoutMs: 2_000 }, directory, new AbortController().signal, hooks,
   );
   assert.equal(bare.status, "error");
   assert.equal(bare.resultText, "Exit code 7");
 
   const withStderr = await executor.run(
-    { command: "printf oops 1>&2; exit 9", timeoutMs: 2_000 }, [directory], new AbortController().signal, hooks,
+    { command: "printf oops 1>&2; exit 9", timeoutMs: 2_000 }, directory, new AbortController().signal, hooks,
   );
   assert.equal(withStderr.resultText, "Exit code 9\noops");
 
   const mixed = await executor.run(
-    { command: "printf out; printf err 1>&2; exit 3", timeoutMs: 2_000 }, [directory], new AbortController().signal, hooks,
+    { command: "printf out; printf err 1>&2; exit 3", timeoutMs: 2_000 }, directory, new AbortController().signal, hooks,
   );
   assert.match(mixed.resultText, /^Exit code 3\n(outerr|errout)$/);
 });
@@ -137,7 +137,7 @@ test("does not leak Node watch dependency reporting into Bash descendants", asyn
         command: `${quoteShellArgument(interpreterPath)} -e 'process.stdout.write(process.env.WATCH_REPORT_DEPENDENCIES ?? "unset")'`,
         timeoutMs: 2_000,
       },
-      [directory],
+      directory,
       new AbortController().signal,
       { onRunning: () => undefined, onOutput: () => undefined },
     );
@@ -154,18 +154,18 @@ test("times Bash out and serializes concurrent calls within one executor", async
   const executor = new BashExecutor();
   const starts: string[] = [];
   const first = executor.run(
-    { command: "sleep 0.15", timeoutMs: 2_000 }, [directory], new AbortController().signal,
+    { command: "sleep 0.15", timeoutMs: 2_000 }, directory, new AbortController().signal,
     { onRunning: () => starts.push("first"), onOutput: () => undefined },
   );
   const second = executor.run(
-    { command: "printf second", timeoutMs: 2_000 }, [directory], new AbortController().signal,
+    { command: "printf second", timeoutMs: 2_000 }, directory, new AbortController().signal,
     { onRunning: () => starts.push("second"), onOutput: () => undefined },
   );
   await Promise.all([first, second]);
   assert.deepEqual(starts, ["first", "second"]);
 
   const timedOut = await executor.run(
-    { command: "sleep 2", timeoutMs: 100 }, [directory], new AbortController().signal,
+    { command: "sleep 2", timeoutMs: 100 }, directory, new AbortController().signal,
     { onRunning: () => undefined, onOutput: () => undefined },
   );
   assert.equal(timedOut.status, "timed_out");
@@ -180,14 +180,14 @@ test("separate session executors run concurrently", async () => {
   let firstCompleted = false;
   let secondStartedBeforeFirstCompleted = false;
   const first = firstExecutor.run(
-    { command: "sleep 0.2", timeoutMs: 2_000 }, [directory], new AbortController().signal,
+    { command: "sleep 0.2", timeoutMs: 2_000 }, directory, new AbortController().signal,
     { onRunning: () => undefined, onOutput: () => undefined },
   ).then((result) => {
     firstCompleted = true;
     return result;
   });
   const second = secondExecutor.run(
-    { command: "printf parallel", timeoutMs: 2_000 }, [directory], new AbortController().signal,
+    { command: "printf parallel", timeoutMs: 2_000 }, directory, new AbortController().signal,
     {
       onRunning: () => { secondStartedBeforeFirstCompleted = !firstCompleted; },
       onOutput: () => undefined,
@@ -203,7 +203,7 @@ test("aborting a foreground Bash call stops its process", async () => {
   const controller = new AbortController();
   const started = Date.now();
   const result = executor.run(
-    { command: "sleep 10", timeoutMs: 20_000 }, [directory], controller.signal,
+    { command: "sleep 10", timeoutMs: 20_000 }, directory, controller.signal,
     { onRunning: () => controller.abort(), onOutput: () => undefined },
   );
 
@@ -222,7 +222,7 @@ test("foreground Bash waits for its running status to persist before spawning", 
 
   const result = executor.run(
     { command: "printf started > foreground-started", timeoutMs: 2_000 },
-    [directory],
+    directory,
     new AbortController().signal,
     {
       onRunning: async () => {
@@ -241,18 +241,18 @@ test("foreground Bash waits for its running status to persist before spawning", 
   assert.equal(await readFile(marker, "utf8"), "started");
 });
 
-test("rejects a working directory outside the allowed roots", async () => {
+test("accepts a working directory outside the session roots", async () => {
   const directory = await mkdtemp(join(tmpdir(), "amber-bash-"));
   const executor = new BashExecutor();
-  await assert.rejects(
-    executor.run(
-      { command: "pwd", workingDirectory: tmpdir(), timeoutMs: 2_000 },
-      [directory],
-      new AbortController().signal,
-      { onRunning: () => undefined, onOutput: () => undefined },
-    ),
-    /outside the project and added directories/,
+  const result = await executor.run(
+    { command: "pwd", workingDirectory: tmpdir(), timeoutMs: 2_000 },
+    directory,
+    new AbortController().signal,
+    { onRunning: () => undefined, onOutput: () => undefined },
   );
+  assert.equal(result.status, "complete");
+  assert.equal(result.workingDirectory, await realpath(tmpdir()));
+  assert.equal(result.output.trim(), await realpath(tmpdir()));
 });
 
 test("spills truncated foreground output to a temp file and reports its path", async () => {
@@ -260,7 +260,7 @@ test("spills truncated foreground output to a temp file and reports its path", a
   const command = `seq 1 ${MAX_OUTPUT_CHARACTERS + 1_000}`;
   const result = await new BashExecutor().run(
     { command, timeoutMs: 5_000 },
-    [directory],
+    directory,
     new AbortController().signal,
     { onRunning: () => undefined, onOutput: () => undefined },
   );
@@ -279,7 +279,7 @@ test("streams overflow to the spill file while surfacing the truncation marker",
   const directory = await mkdtemp(join(tmpdir(), "amber-bash-"));
   const result = await new BashExecutor().run(
     { command: `seq 1 ${MAX_OUTPUT_CHARACTERS + 100}`, timeoutMs: 5_000 },
-    [directory],
+    directory,
     new AbortController().signal,
     { onRunning: () => undefined, onOutput: () => undefined },
   );

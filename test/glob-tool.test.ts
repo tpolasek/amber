@@ -51,7 +51,7 @@ test("lists matching files newest first", async () => {
   const base = Date.now() / 1000 - 1_000;
   await utimes(join(directory, "older.txt"), base - 100, base - 100);
   await utimes(join(directory, "newer.txt"), base, base);
-  const result = await executeGlob(parseGlobInput({ pattern: "*.txt" }), [directory], directory, signal());
+  const result = await executeGlob(parseGlobInput({ pattern: "*.txt" }), directory, signal());
   assert.equal(result.resultText, "newer.txt\nolder.txt");
   assert.equal(result.output, result.resultText);
   assert.equal(result.workingDirectory, directory);
@@ -63,9 +63,9 @@ test("only recursive patterns descend into subdirectories", async () => {
   await writeFile(join(directory, "top.ts"), "top\n");
   await writeFile(join(directory, "sub", "nested.ts"), "nested\n");
   await writeFile(join(directory, "skipped.txt"), "skip\n");
-  const direct = await executeGlob(parseGlobInput({ pattern: "*.ts" }), [directory], directory, signal());
+  const direct = await executeGlob(parseGlobInput({ pattern: "*.ts" }), directory, signal());
   assert.equal(direct.resultText, "top.ts");
-  const recursive = await executeGlob(parseGlobInput({ pattern: "**/*.ts" }), [directory], directory, signal());
+  const recursive = await executeGlob(parseGlobInput({ pattern: "**/*.ts" }), directory, signal());
   assert.deepEqual(recursive.resultText.split("\n").sort(), ["sub/nested.ts", "top.ts"]);
 });
 
@@ -82,18 +82,18 @@ test("single-star directory components match exactly one level", async () => {
 
   const directoryFiles = await executeGlob(
     parseGlobInput({ pattern: "tool_tests/*" }),
-    [directory], directory, signal(),
+    directory, signal(),
   );
   assert.deepEqual(directoryFiles.resultText.split("\n").sort(), ["tool_tests/direct.ts", "tool_tests/hello.py"]);
 
-  const oneLevel = await executeGlob(parseGlobInput({ pattern: "*/hello.py" }), [directory], directory, signal());
+  const oneLevel = await executeGlob(parseGlobInput({ pattern: "*/hello.py" }), directory, signal());
   assert.deepEqual(oneLevel.resultText.split("\n").sort(), ["other/hello.py", "tool_tests/hello.py"]);
 });
 
 test("reports no files without matches", async () => {
   const directory = await fixture();
   await writeFile(join(directory, "sample.txt"), "content\n");
-  const result = await executeGlob(parseGlobInput({ pattern: "*.rs" }), [directory], directory, signal());
+  const result = await executeGlob(parseGlobInput({ pattern: "*.rs" }), directory, signal());
   assert.equal(result.resultText, "No files found");
 });
 
@@ -102,7 +102,7 @@ test("truncates results at 100 files with a note", async () => {
   for (let index = 0; index < 105; index += 1) {
     await writeFile(join(directory, `file-${String(index).padStart(3, "0")}.txt`), `${index}\n`);
   }
-  const result = await executeGlob(parseGlobInput({ pattern: "*.txt" }), [directory], directory, signal());
+  const result = await executeGlob(parseGlobInput({ pattern: "*.txt" }), directory, signal());
   const lines = result.resultText.split("\n");
   assert.equal(lines.length, 101);
   assert.equal(new Set(lines.slice(0, 100)).size, 100);
@@ -112,37 +112,38 @@ test("truncates results at 100 files with a note", async () => {
   );
 });
 
-test("resolves relative and absolute search paths and rejects invalid ones", async () => {
+test("resolves relative and absolute search paths inside and outside the working directory", async () => {
   const directory = await fixture();
   await mkdir(join(directory, "sub"));
   await writeFile(join(directory, "sub", "file.txt"), "content\n");
   const relative = await executeGlob(
     parseGlobInput({ pattern: "*.txt", path: "sub" }),
-    [directory], directory, signal(),
+    directory, signal(),
   );
   assert.equal(relative.resultText, "sub/file.txt");
   const absolute = await executeGlob(
     parseGlobInput({ pattern: "*.txt", path: join(directory, "sub") }),
-    [directory], directory, signal(),
+    directory, signal(),
   );
   assert.equal(absolute.resultText, "sub/file.txt");
   const embeddedDirectory = await executeGlob(
     parseGlobInput({ pattern: "sub/*.txt" }),
-    [directory], directory, signal(),
+    directory, signal(),
   );
   assert.equal(embeddedDirectory.resultText, relative.resultText);
   await assert.rejects(
-    executeGlob(parseGlobInput({ pattern: "*.txt", path: "missing" }), [directory], directory, signal()),
+    executeGlob(parseGlobInput({ pattern: "*.txt", path: "missing" }), directory, signal()),
     /Path does not exist: missing/,
   );
   await assert.rejects(
-    executeGlob(parseGlobInput({ pattern: "*.txt", path: "sub/file.txt" }), [directory], directory, signal()),
+    executeGlob(parseGlobInput({ pattern: "*.txt", path: "sub/file.txt" }), directory, signal()),
     /not a directory/,
   );
-  await assert.rejects(
-    executeGlob(parseGlobInput({ pattern: "*.txt", path: tmpdir() }), [directory], directory, signal()),
-    /outside the project and added directories/,
-  );
+  const outside = await mkdtemp(join(tmpdir(), "amber-glob-outside-"));
+  await writeFile(join(outside, "outside.txt"), "content\n");
+  const outsideGlob = await executeGlob(parseGlobInput({ pattern: "*.txt", path: outside }), directory, signal());
+  assert.equal(outsideGlob.resultText, join(outside, "outside.txt"));
+  assert.equal(outsideGlob.workingDirectory, outside);
 });
 
 test("ripgrep and fallback backends apply identical glob semantics", async (context) => {
@@ -172,7 +173,7 @@ test("ripgrep and fallback backends apply identical glob semantics", async (cont
     for (const [pattern, files] of expected) {
       const result = await executeGlob(
         parseGlobInput({ pattern }),
-        [directory], directory, signal(), backend,
+        directory, signal(), backend,
       );
       assert.deepEqual(result.resultText.split("\n").sort(), files, `${backend}: ${pattern}`);
     }
@@ -184,7 +185,7 @@ test("includes hidden files but excludes version control directories", async () 
   await writeFile(join(directory, ".hidden.txt"), "hidden\n");
   await mkdir(join(directory, ".git"));
   await writeFile(join(directory, ".git", "config.txt"), "git\n");
-  const result = await executeGlob(parseGlobInput({ pattern: "**/*.txt" }), [directory], directory, signal());
+  const result = await executeGlob(parseGlobInput({ pattern: "**/*.txt" }), directory, signal());
   const paths = result.resultText.split("\n");
   assert.ok(paths.includes(".hidden.txt"));
   assert.ok(!paths.some((path) => path.includes(".git")));
@@ -193,7 +194,7 @@ test("includes hidden files but excludes version control directories", async () 
 test("an aborted signal rejects the search", async () => {
   const directory = await fixture();
   await assert.rejects(
-    executeGlob(parseGlobInput({ pattern: "*.txt" }), [directory], directory, AbortSignal.abort()),
+    executeGlob(parseGlobInput({ pattern: "*.txt" }), directory, AbortSignal.abort()),
     (error: unknown) => error instanceof Error && error.name === "AbortError",
   );
 });
@@ -227,7 +228,7 @@ test("returns readable matches when a subdirectory is unreadable", async () => {
   await writeFile(join(directory, "visible.txt"), "ok\n");
   await chmod(locked, 0);
   try {
-    const result = await executeGlob(parseGlobInput({ pattern: "**/*.txt" }), [directory], directory, signal());
+    const result = await executeGlob(parseGlobInput({ pattern: "**/*.txt" }), directory, signal());
     const paths = result.resultText.split("\n");
     assert.ok(paths.includes("visible.txt"), result.resultText);
     assert.ok(!paths.some((path) => path.includes("secret.txt") || path.includes("locked")), result.resultText);

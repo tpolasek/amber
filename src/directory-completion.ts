@@ -1,8 +1,6 @@
-import { realpathSync } from "node:fs";
 import { readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import { isWithinDirectory } from "./paths.js";
+import { isAbsolute, join, resolve, sep } from "node:path";
 
 const MAX_DIRECTORY_COMPLETIONS = 40;
 
@@ -18,25 +16,22 @@ export interface FileCompletion extends DirectoryCompletion {
 export async function completeDirectories(
   fragment: string,
   baseDirectory: string,
-  allowedRoots?: string[],
 ): Promise<DirectoryCompletion[]> {
-  const completions = await completePathEntries(fragment, baseDirectory, "directories", allowedRoots);
+  const completions = await completePathEntries(fragment, baseDirectory, "directories");
   return completions.map(({ value, absolutePath }) => ({ value, absolutePath }));
 }
 
 export function completeFiles(
   fragment: string,
   baseDirectory: string,
-  allowedRoots?: string[],
 ): Promise<FileCompletion[]> {
-  return completePathEntries(fragment, baseDirectory, "files", allowedRoots);
+  return completePathEntries(fragment, baseDirectory, "files");
 }
 
 async function completePathEntries(
   fragment: string,
   baseDirectory: string,
   mode: "directories" | "files",
-  allowedRoots?: string[],
 ): Promise<FileCompletion[]> {
   const parts = completionParts(fragment, baseDirectory);
   let parentDirectory: string;
@@ -46,7 +41,6 @@ async function completePathEntries(
   } catch {
     return [];
   }
-  if (allowedRoots && !pathAllowed(parentDirectory, allowedRoots)) return [];
 
   let entries;
   try {
@@ -70,7 +64,6 @@ async function completePathEntries(
       const entryStat = await stat(absolutePath);
       const kind = entryStat.isDirectory() ? "directory" : entryStat.isFile() ? "file" : undefined;
       if (!kind || mode === "directories" && kind !== "directory") continue;
-      if (allowedRoots && !pathAllowed(absolutePath, allowedRoots)) continue;
       completions.push({
         value: `${parts.displayPrefix}${entry.name}${mode === "files" && kind === "directory" ? sep : ""}`,
         absolutePath,
@@ -122,12 +115,4 @@ function completionParts(fragment: string, baseDirectory: string): {
     ? resolve(displayPrefix || sep)
     : resolve(baseDirectory, displayPrefix || ".");
   return { parentCandidate, displayPrefix, namePrefix };
-}
-
-function pathAllowed(candidate: string, roots: string[]): boolean {
-  return roots.some((root) => isWithinDirectory(candidate, canonicalRoot(root)));
-}
-
-function canonicalRoot(directory: string): string {
-  try { return realpathSync(directory); } catch { return directory; }
 }

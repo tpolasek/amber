@@ -755,7 +755,7 @@ async function runSkillShell(
 async function runBash(command: string, options: SkillExpansionOptions): Promise<string> {
   const result = await new BashExecutor().run(
     { command, workingDirectory: options.cwd, timeoutMs: DEFAULT_BASH_TIMEOUT_S * 1_000 },
-    [options.cwd],
+    options.cwd,
     options.signal,
     { onRunning: () => undefined, onOutput: () => undefined },
   );
