@@ -84,11 +84,7 @@ test("session abort stops only agent background tasks after aborting active runs
     async () => {
       assert.equal(root.signal.aborted, true);
       assert.equal(activeAgent.signal.aborted, true);
-      return [
-        { id: "root" },
-        { id: "active-agent" },
-        { id: "inactive-agent" },
-      ];
+      return ["root", "active-agent", "inactive-agent"];
     },
     (sessionId) => {
       abortedRelatedOperations.push(sessionId);

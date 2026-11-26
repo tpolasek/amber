@@ -6,10 +6,6 @@ interface ActiveSessionRun {
   session?: Session;
 }
 
-interface SessionFamilyMember {
-  id: string;
-}
-
 interface BackgroundSessionTasks {
   stopSession(sessionId: string): Array<{ id: string }>;
 }
@@ -84,7 +80,7 @@ export async function abortSessionOperations(
   rootSessionId: string,
   activeSessions: ActiveSessionRuns,
   backgroundTasks: BackgroundSessionTasks,
-  loadFamily: () => Promise<readonly SessionFamilyMember[]>,
+  loadFamilyIds: () => Promise<readonly string[]>,
   abortRelatedOperation?: (sessionId: string) => void,
 ): Promise<SessionAbortResult> {
   const sessionIds = activeSessions.abortTree(rootSessionId, abortRelatedOperation);
@@ -100,8 +96,7 @@ export async function abortSessionOperations(
   // Stop background work for active agents immediately, then sweep persisted
   // descendants to catch background work belonging to agents that already exited.
   for (const sessionId of sessionIds) stopAgentBackgroundTasks(sessionId);
-  const family = await loadFamily();
-  for (const session of family) stopAgentBackgroundTasks(session.id);
+  for (const sessionId of await loadFamilyIds()) stopAgentBackgroundTasks(sessionId);
 
   return { sessionIds, backgroundTaskIds };
 }

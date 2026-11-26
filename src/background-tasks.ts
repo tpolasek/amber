@@ -7,6 +7,8 @@ import { taskNotFoundError } from "./task-errors.js";
 
 const TASK_ID_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz";
 const MAX_TASK_STREAM_CHARACTERS = 20_000;
+/** Finished tasks kept for TaskOutput reads and completion notifications; the oldest go first. */
+const MAX_RETAINED_FINISHED_TASKS = 64;
 
 export type BackgroundTaskStatus = "running" | "completed" | "failed" | "timed_out" | "killed";
 
@@ -44,8 +46,14 @@ export interface TaskRetrieval {
 
 export class BackgroundTaskManager {
   readonly #tasks = new Map<string, ManagedTask>();
+  readonly #finished: string[] = [];
+  readonly #maxRetainedFinishedTasks: number;
   /** Invoked once per finished task; used to notify the owning session. */
   onFinished?: (task: BackgroundTask) => void;
+
+  constructor(maxRetainedFinishedTasks = MAX_RETAINED_FINISHED_TASKS) {
+    this.#maxRetainedFinishedTasks = maxRetainedFinishedTasks;
+  }
 
   async start(
     sessionId: string,
@@ -201,6 +209,10 @@ export class BackgroundTaskManager {
     if (task.forceKillHandle) clearTimeout(task.forceKillHandle);
     await task.combinedBuffer.finalize();
     task.resolveCompletion();
+    this.#finished.push(task.id);
+    while (this.#finished.length > this.#maxRetainedFinishedTasks) {
+      this.#tasks.delete(this.#finished.shift()!);
+    }
     this.onFinished?.(publicTask(task));
   }
 }

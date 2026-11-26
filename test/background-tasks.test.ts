@@ -76,6 +76,23 @@ test("background Bash returns immediately and TaskOutput preserves stdout and st
   assert.equal(completed?.combinedOutput, "out-1\nerr-1\nout-2\n");
 });
 
+test("finished tasks are retained up to a bound, oldest first", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "amber-task-"));
+  const manager = new BackgroundTaskManager(2);
+  const started: string[] = [];
+  for (let index = 0; index < 3; index += 1) {
+    const task = await manager.start("session-one", {
+      command: "true", description: `task ${index}`, timeoutMs: 2_000, runInBackground: true,
+    }, directory);
+    // Finishing in start order keeps the eviction order deterministic.
+    await manager.output("session-one", task.id, true, 2_000);
+    started.push(task.id);
+  }
+  assert.equal(manager.get("session-one", started[0]!), null);
+  assert.equal(manager.get("session-one", started[1]!)?.status, "completed");
+  assert.equal(manager.get("session-one", started[2]!)?.status, "completed");
+});
+
 test("TaskOutput times out without stopping a task", async () => {
   const directory = await mkdtemp(join(tmpdir(), "amber-task-"));
   const manager = new BackgroundTaskManager();

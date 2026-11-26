@@ -279,6 +279,11 @@ test("resolves a complete root session family from the root or a nested agent", 
   assert.deepEqual(new Set((await store.family(nestedAgent.id)).map((session) => session.id)), expected);
   assert.equal((await store.family(root.id)).some((session) => session.id === unrelated.id), false);
   assert.deepEqual(await store.family("missing.session.id"), []);
+  // The ids alone come from metadata, root first, without loading any log.
+  const ids = await store.familyIds(nestedAgent.id);
+  assert.equal(ids[0], root.id);
+  assert.deepEqual(new Set(ids), expected);
+  assert.deepEqual(await store.familyIds("missing.session.id"), []);
 });
 
 test("persists, forks, inherits, clears, and deletes plan mode state and files", async () => {

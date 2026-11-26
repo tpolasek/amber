@@ -643,7 +643,7 @@ if (method === "POST" && abortMatch?.[1]) {
     session.id,
     activeSessions,
     backgroundTasks,
-    () => store.family(session.id),
+    () => store.familyIds(session.id),
     (sessionId) => compactionRuns.get(sessionId)?.controller.abort(),
   );
   json(response, 200, {

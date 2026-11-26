@@ -410,33 +410,40 @@ export class SessionStore {
       }));
   }
 
-  async family(id: string): Promise<Session[]> {
-    let root = await this.get(id);
+  /** The session's root followed by every persisted descendant of that root, read from metadata alone. */
+  async familyIds(id: string): Promise<string[]> {
+    if (!SESSION_ID.test(id)) return [];
+    let root = await this.#readMetadata(id);
     if (!root) return [];
-    const ancestors = new Set([root.id]);
-    while (root.parentSessionId && !ancestors.has(root.parentSessionId)) {
-      const parent = await this.get(root.parentSessionId);
+    const seen = new Set([root.session.id]);
+    while (root.session.parentSessionId && !seen.has(root.session.parentSessionId)) {
+      const parent = await this.#readMetadata(root.session.parentSessionId);
       if (!parent) break;
       root = parent;
-      ancestors.add(root.id);
+      seen.add(parent.session.id);
     }
 
     const entries = await this.#readMetadataEntries();
-    const familyIds = new Set([root.id]);
+    const ids = [root.session.id];
+    const members = new Set(ids);
     let foundDescendant = true;
     while (foundDescendant) {
       foundDescendant = false;
       for (const metadata of entries) {
         const parentId = metadata.session.parentSessionId;
-        if (parentId && familyIds.has(parentId) && !familyIds.has(metadata.session.id)) {
-          familyIds.add(metadata.session.id);
+        if (parentId && members.has(parentId) && !members.has(metadata.session.id)) {
+          members.add(metadata.session.id);
+          ids.push(metadata.session.id);
           foundDescendant = true;
         }
       }
     }
-    const family: Session[] = [root];
-    for (const memberId of familyIds) {
-      if (memberId === root.id) continue;
+    return ids;
+  }
+
+  async family(id: string): Promise<Session[]> {
+    const family: Session[] = [];
+    for (const memberId of await this.familyIds(id)) {
       const member = await this.get(memberId);
       if (member) family.push(member);
     }
@@ -495,7 +502,13 @@ export class SessionStore {
   #enqueue(id: string, write: () => Promise<void>): Promise<void> {
     const previous = this.#writeChains.get(id) ?? Promise.resolve();
     const chained = previous.then(write, write);
-    this.#writeChains.set(id, chained.catch(() => undefined));
+    const settled = chained.catch(() => undefined);
+    this.#writeChains.set(id, settled);
+    // The chain matters only while a write is pending; a later enqueue stores
+    // its own chain first, so this never drops a live one.
+    void settled.then(() => {
+      if (this.#writeChains.get(id) === settled) this.#writeChains.delete(id);
+    });
     return chained;
   }
 
