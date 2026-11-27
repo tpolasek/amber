@@ -1,6 +1,7 @@
 import { anthropicDriver } from "./provider.js";
 import { createOpenAICodexDriver, openAIDriver, type OpenAIAuthResolver } from "./openai-provider.js";
 import { configuredSetting, type AmberSettings, type ProviderSettings } from "./settings.js";
+import { errorMessage } from "./errors.js";
 import type { ProviderDriver } from "./provider-driver.js";
 import type { LlmProvider, ProviderProtocol, ThinkingLevel } from "./types.js";
 
@@ -22,17 +23,21 @@ export class ProviderCatalog {
   readonly models: AvailableModel[];
   readonly defaultModel: string;
   readonly defaultAgentModel: string | undefined;
+  /** Error per provider whose discovery failed and fell back to its configured models. */
+  readonly discoveryFailures: string[];
   readonly #providers: Map<string, LlmProvider>;
 
   private constructor(
     models: AvailableModel[],
     defaultModel: string,
     defaultAgentModel: string | undefined,
+    discoveryFailures: string[],
     providers: Map<string, LlmProvider>,
   ) {
     this.models = models;
     this.defaultModel = defaultModel;
     this.defaultAgentModel = defaultAgentModel;
+    this.discoveryFailures = discoveryFailures;
     this.#providers = providers;
   }
 
@@ -49,6 +54,7 @@ export class ProviderCatalog {
     const models: AvailableModel[] = [];
     const providers = new Map<string, LlmProvider>();
     const providerDefaults = new Map<string, string>();
+    const discoveryFailures: string[] = [];
     for (const [providerName, provider] of configuredProviders) {
       const driver = driverFor(provider, options.openAICodexAuth);
       const explicitModelNames = Object.keys(provider.models);
@@ -71,6 +77,7 @@ export class ProviderCatalog {
         if (fallbackModels.length === 0) {
           throw new Error(`Could not discover models for provider '${providerName}': ${errorMessage(error)}`);
         }
+        discoveryFailures.push(`provider '${providerName}': ${errorMessage(error)}`);
         discovered = fallbackModels.map((id) => ({ id, displayName: id }));
       }
       const discoveredById = new Map(discovered.map((model) => [model.id, model]));
@@ -129,7 +136,7 @@ export class ProviderCatalog {
     if (defaultAgentModel && !providers.has(defaultAgentModel)) {
       throw new Error(`Default agent model '${defaultAgentModel}' is not configured`);
     }
-    return new ProviderCatalog(models, defaultModel, defaultAgentModel, providers);
+    return new ProviderCatalog(models, defaultModel, defaultAgentModel, discoveryFailures, providers);
   }
 
   provider(modelKey: string | undefined): LlmProvider {
@@ -174,8 +181,4 @@ function driverFor(provider: ProviderSettings, openAICodexAuth?: OpenAIAuthResol
     }));
   }
   return provider.api === "openai" ? openAIDriver : anthropicDriver;
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

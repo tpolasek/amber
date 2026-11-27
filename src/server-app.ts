@@ -217,6 +217,8 @@ let settings: AmberSettings | undefined;
 let configurationError: string | undefined;
 let providerCatalog: ProviderCatalog | undefined;
 let providerCatalogLoadedAt = 0;
+/** Last discovery-failure report logged, so a persistently degraded catalog logs once. */
+let loggedDiscoveryFailures = "";
 let provider: LlmProvider | undefined;
 let agentDefinitions: AgentDefinition[] = [];
 const loginCatalogActivations = new Map<string, Promise<void>>();
@@ -3047,6 +3049,11 @@ function activateConfiguration(nextSettings: AmberSettings, nextCatalog: Provide
   agentDefinitions = nextSettings.agents;
   claudeCodeTools = createClaudeCodeTools(agentDefinitions);
   configurationError = undefined;
+  const failures = nextCatalog.discoveryFailures.join("; ");
+  if (failures && failures !== loggedDiscoveryFailures) {
+    loggedDiscoveryFailures = failures;
+    logServerError(`amber: model discovery failed, using configured models only: ${failures}`);
+  }
 }
 
 function deactivateConfiguration(nextSettings: AmberSettings, error: unknown): void {
@@ -3066,13 +3073,16 @@ function loadProviderCatalog(candidate: AmberSettings): Promise<ProviderCatalog>
 }
 
 const MODEL_CATALOG_TTL_MS = 6 * 60 * 60 * 1000;
+/** Discovery that failed (network down at boot, firewall, provider outage) leaves only the configured defaults; it retries far sooner than the TTL. */
+const FAILED_DISCOVERY_TTL_MS = 30 * 1000;
 let modelCatalogRefresh: Promise<void> | undefined;
 
 /** Re-discovers models when the in-memory catalog is stale, keeping the current catalog on failure. */
 async function refreshStaleModelCatalog(): Promise<void> {
   const catalogSettings = settings;
   if (!catalogSettings || !providerCatalog) return;
-  if (Date.now() - providerCatalogLoadedAt < MODEL_CATALOG_TTL_MS) return;
+  const ttl = providerCatalog.discoveryFailures.length > 0 ? FAILED_DISCOVERY_TTL_MS : MODEL_CATALOG_TTL_MS;
+  if (Date.now() - providerCatalogLoadedAt < ttl) return;
   if (!modelCatalogRefresh) {
     modelCatalogRefresh = (async () => {
       try {

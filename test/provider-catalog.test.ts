@@ -51,6 +51,7 @@ test("discovers every provider model and merges configured overrides", async () 
   const catalog = await ProviderCatalog.load(settings, fetcher);
 
   assert.equal(catalog.defaultModel, "zai/glm-5.3");
+  assert.deepEqual(catalog.discoveryFailures, []);
   assert.deepEqual(catalog.models, [
     {
       key: "zai/glm-5.3",
@@ -144,6 +145,42 @@ test("uses explicit models when discovery is unavailable", async () => {
   const catalog = await ProviderCatalog.load(settings, unavailable);
   assert.equal(catalog.defaultModel, "zai/glm-5.3");
   assert.deepEqual(catalog.models.map((model) => model.key), ["zai/glm-5.3"]);
+  assert.match(catalog.discoveryFailures[0]!, /provider 'zai': model list failed \(404\): not supported/);
+});
+
+test("records failures only for the providers whose discovery fell back", async () => {
+  const settings: AmberSettings = {
+    default_provider: "zai",
+    providers: {
+      zai: {
+        api: "anthropic",
+        auth_key: "key",
+        auth_url: "https://zai.example.test",
+        default_model: "glm-main",
+        models: {},
+      },
+      lan: {
+        api: "openai",
+        auth_key: "key",
+        auth_url: "http://192.168.1.136:8001/v1",
+        default_model: "lan-model",
+        models: {},
+      },
+    },
+    agents: [],
+  };
+  const fetcher: typeof fetch = async (input) => {
+    if (new URL(String(input)).hostname === "zai.example.test") {
+      return Response.json({ data: [{ id: "glm-main" }], has_more: false });
+    }
+    throw new TypeError("fetch failed", { cause: new Error("connect ECONNREFUSED 192.168.1.136:8001") });
+  };
+
+  const catalog = await ProviderCatalog.load(settings, fetcher);
+  assert.equal(catalog.discoveryFailures.length, 1);
+  // The cause names the real problem, which "fetch failed" alone hides.
+  assert.match(catalog.discoveryFailures[0]!, /provider 'lan': fetch failed \(connect ECONNREFUSED 192\.168\.1\.136:8001\)/);
+  assert.deepEqual(catalog.models.map((model) => model.key), ["zai/glm-main", "lan/lan-model"]);
 });
 
 test("selects a provider default for agents independently of the session provider", async () => {
