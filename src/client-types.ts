@@ -5,7 +5,12 @@ export interface CacheUsage { input: number; cached: number; requests: number }
 export type ToolStatus = "queued" | "running" | "complete" | "error" | "timed_out";
 export interface ToolStatusDisplay { text: string; appendElapsed?: boolean }
 export interface ToolReadRange { startLine: number; endLine: number; totalLines: number }
-export interface MessageImage { mediaType: "image/jpeg" | "image/png" | "image/gif" | "image/webp"; data: string }
+export type ImageMediaType = "image/jpeg" | "image/png" | "image/gif" | "image/webp";
+/** Images still carried inline in a message (legacy messages, pending uploads). */
+export interface InlineImage { mediaType: ImageMediaType; data: string }
+/** Images stored under the session's image directory, served over HTTP by `ref`. */
+export interface StoredImage { mediaType: ImageMediaType; ref: string }
+export type MessageImage = InlineImage | StoredImage;
 export interface ToolCall { id: string; name: string; input: Record<string, unknown>; status: ToolStatus; output: string; startedAt?: string; completedAt?: string; durationMs?: number; exitCode?: number | null; workingDirectory?: string; timeoutMs?: number; filePath?: string; readRange?: ToolReadRange; statusDisplay?: ToolStatusDisplay; agentSessionId?: string; agentType?: string; agentModel?: string; agentThinkingLevel?: ThinkingLevel; agentNotificationDeliveredAt?: string; skillModel?: string; skillEffort?: string; images?: MessageImage[] }
 export interface Message { id: string; role: "user" | "assistant"; content: string; thinking?: string; thinkingSignature?: string; thinkingProvider?: "anthropic" | "openai"; streamingThinking?: boolean; resyncedThinking?: boolean; createdAt: string; status: "streaming" | "complete" | "error"; kind?: "chat" | "command" | "fork-banner" | "agent-banner" | "plan-banner" | "compact-banner" | "tool-result" | "skill" | "skill-catalog" | "agent-notification"; sourceSessionId?: string; forkedSessionId?: string; usage?: TokenUsage; toolCalls?: ToolCall[]; toolUseId?: string; toolError?: boolean; skillName?: string; compactSummary?: string; images?: MessageImage[] }
 export interface SessionCompaction { summary: string; throughMessageId: string; createdAt: string; coveredMessageCount: number }

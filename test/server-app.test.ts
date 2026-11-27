@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -134,5 +134,25 @@ test("server-app serves API and static routes over HTTP", async (t) => {
     assert.equal(response.status, 403);
     const body = (await response.json()) as { error: string };
     assert.match(body.error, /token/i);
+  });
+
+  await t.test("GET /api/sessions/:id/images/:ref serves a session's stored images", async () => {
+    const sessionId = "amber.image.test";
+    const ref = `${"a".repeat(64)}.png`;
+    const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    mkdirSync(join(home, "images", sessionId), { recursive: true });
+    writeFileSync(join(home, "images", sessionId, ref), bytes);
+
+    const response = await fetch(`${base}/api/sessions/${sessionId}/images/${ref}`);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("content-type"), "image/png");
+    assert.match(response.headers.get("cache-control") ?? "", /immutable/);
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), bytes);
+
+    const missing = await fetch(`${base}/api/sessions/${sessionId}/images/${"b".repeat(64)}.png`);
+    assert.equal(missing.status, 404);
+    assert.deepEqual(await missing.json(), { error: "Image not found" });
+    const malformed = await fetch(`${base}/api/sessions/${sessionId}/images/not-a-ref.png`);
+    assert.equal(malformed.status, 404);
   });
 });

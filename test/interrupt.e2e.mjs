@@ -7,7 +7,7 @@
 //
 // Usage: npm run test:e2e   (run from the repository root; builds first)
 import { createServer } from "node:http";
-import { access, chmod, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { access, chmod, mkdtemp, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { spawn } from "node:child_process";
@@ -214,6 +214,9 @@ function planResponse(payload) {
   }
   if (firstText.includes("MAX TOKENS SCENARIO")) {
     return { text: "partial response before the limit", stopReason: "max_tokens" };
+  }
+  if (firstText.includes("STORED IMAGE SCENARIO")) {
+    return { text: "image received" };
   }
   if (firstText.includes("STREAM HOLD")) {
     return { tools: [{ id: "stream-hold-bash", command: "echo held" }], holdOpenMs: 1_500 };
@@ -1258,6 +1261,53 @@ async function runProviderErrorScenario(mock, amber) {
     JSON.stringify(events.find((event) => event.event === "error")?.error));
 }
 
+async function runStoredImageScenario(mock, amber, runDirectory) {
+  console.log("\n== images stored out of band");
+  mock.reset();
+  const { body } = await postJson(amberUrl(amber.port, "/api/sessions"), { name: "stored image", path: tmpdir() });
+  const sessionId = body.session.id;
+  const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const response = await fetch(amberUrl(amber.port, `/api/sessions/${sessionId}/messages`), {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ content: "STORED IMAGE SCENARIO", images: [{ mediaType: "image/png", data: bytes.toString("base64") }] }),
+  });
+  const events = [];
+  await readStream(response, (event, data) => events.push({ event, ...data }));
+  const stored = events.find((event) => event.event === "start")?.userMessage?.images?.[0];
+  check("the streamed user message references the stored image",
+    stored?.mediaType === "image/png" && /^[a-f0-9]{64}\.png$/.test(stored?.ref ?? "") && stored?.data === undefined,
+    JSON.stringify(stored));
+
+  // DATA_DIR is <runDirectory>/data-<port>, so images land in <runDirectory>/images.
+  const imageDirectory = join(runDirectory, "images", sessionId);
+  const files = await readdir(imageDirectory).catch(() => []);
+  check("the image bytes live in the session's image directory",
+    files.length === 1 && files[0] === stored?.ref
+      && (await readFile(join(imageDirectory, files[0]))).equals(bytes),
+    JSON.stringify(files));
+  // The image's token estimate trips the small e2e compact threshold, so later
+  // requests see only the summary; the first model turn must carry the bytes.
+  const sent = mock.requests().filter((request) => request.tools)
+    .some((request) => JSON.stringify(request.messages).includes(bytes.toString("base64")));
+  check("the model request still carries the image as base64", sent);
+  const log = await readFile(join(runDirectory, `data-${amber.port}`, `${sessionId}.log.jsonl`), "utf8");
+  check("the session log carries the reference, not the base64",
+    log.includes(stored?.ref ?? "") && !log.includes(bytes.toString("base64")));
+  const served = await fetch(amberUrl(amber.port, `/api/sessions/${sessionId}/images/${stored?.ref}`));
+  check("the image route serves the stored bytes",
+    served.status === 200 && served.headers.get("content-type") === "image/png"
+      && Buffer.from(await served.arrayBuffer()).equals(bytes),
+    String(served.status));
+
+  const fork = await postJson(amberUrl(amber.port, `/api/sessions/${sessionId}/commands`), { command: "/fork" });
+  const source = await stat(join(imageDirectory, stored?.ref ?? "")).catch(() => null);
+  const linked = await stat(join(runDirectory, "images", fork.body.session?.id ?? "", stored?.ref ?? "")).catch(() => null);
+  check("the fork shares the parent's image file",
+    fork.status === 201 && source !== null && linked?.ino === source.ino,
+    `${fork.status}: ${linked?.ino} vs ${source?.ino}`);
+}
+
 async function runPaginationScenario(mock, runDirectory, basePort) {
   console.log("\n== session transcript pagination");
   mock.reset();
@@ -1914,6 +1964,7 @@ try {
   await runDualBackgroundWakeScenario(mock, amber);
   await runTruncatedResponseScenario(mock, amber);
   await runProviderErrorScenario(mock, amber);
+  await runStoredImageScenario(mock, amber, runDirectory);
   await runPaginationScenario(mock, runDirectory, basePort);
   await runUnqueueScenario(mock, amber);
   await runAgentCompactionScenario(mock, amber);

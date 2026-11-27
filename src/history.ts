@@ -1,6 +1,6 @@
 import type { Message, ProviderContentBlock, ProviderMessage, SessionCompaction, SessionInvokedSkill } from "./types.js";
 import { compactedSkillInstructions } from "./skill-tool.js";
-import { imageBlock } from "./message-images.js";
+import { imageContentBlock } from "./message-images.js";
 
 const SUMMARY_PREFIX = "The following is a generated summary of the earlier conversation. Use it to continue the session, but prefer newer user messages if they conflict with it.\n\n";
 
@@ -18,19 +18,25 @@ export function isProviderMessage(message: Message): boolean {
     || message.kind === "agent-notification";
 }
 
+/** Index of the last message outside the provider window, or -1 when everything is in it. */
+export function providerWindowStart(messages: Message[], compaction?: SessionCompaction): number {
+  const storedBoundaryIndex = compaction
+    ? messages.findIndex((message) => message.id === compaction.throughMessageId)
+    : -1;
+  if (storedBoundaryIndex < 0) return -1;
+  const bannerIndex = messages.findIndex((message, index) => index > storedBoundaryIndex && message.kind === "compact-banner");
+  return bannerIndex >= 0 ? bannerIndex : storedBoundaryIndex;
+}
+
+/** `imageData` carries base64 for the stored images in the window; one without it becomes a placeholder. */
 export function buildProviderHistory(
   messages: Message[],
   excludedMessageId?: string,
   compaction?: SessionCompaction,
   invokedSkills?: SessionInvokedSkill[],
+  imageData?: ReadonlyMap<string, string>,
 ): ProviderMessage[] {
-  const storedBoundaryIndex = compaction
-    ? messages.findIndex((message) => message.id === compaction.throughMessageId)
-    : -1;
-  const bannerIndex = storedBoundaryIndex >= 0
-    ? messages.findIndex((message, index) => index > storedBoundaryIndex && message.kind === "compact-banner")
-    : -1;
-  const boundaryIndex = bannerIndex >= 0 ? bannerIndex : storedBoundaryIndex;
+  const boundaryIndex = providerWindowStart(messages, compaction);
   const activeMessages = boundaryIndex >= 0 ? messages.slice(boundaryIndex + 1) : messages;
   const visibleMessages = activeMessages
     .filter((candidate) => candidate.id !== excludedMessageId && candidate.status === "complete" && isProviderMessage(candidate));
@@ -86,7 +92,7 @@ export function buildProviderHistory(
             ...(message.images?.length
               ? {
                   content: [
-                    ...message.images.map(imageBlock),
+                    ...message.images.map((image) => imageContentBlock(image, imageData)),
                     ...(message.contentBlocks ?? [{ type: "text" as const, text: message.content }]),
                   ],
                 }
@@ -113,7 +119,7 @@ export function buildProviderHistory(
             ]
           : message.images?.length
             ? [
-                ...message.images.map(imageBlock),
+                ...message.images.map((image) => imageContentBlock(image, imageData)),
                 ...(message.content ? [{ type: "text" as const, text: message.content }] : []),
               ]
             : message.content,

@@ -5,7 +5,7 @@ import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path
 import { createTwoFilesPatch, FILE_HEADERS_ONLY } from "diff";
 import { throwIfAborted } from "./abort-error.js";
 import { MAX_IMAGE_BYTES, sniffImageMediaType } from "./message-images.js";
-import type { FileReadState, MessageImage, Session, ToolDefinition, ToolReadRange } from "./types.js";
+import type { FileReadState, InlineImage, Session, ToolDefinition, ToolReadRange } from "./types.js";
 
 const MAX_LINES_TO_READ = 2_000;
 const MAX_READ_BYTES = 256 * 1_024;
@@ -92,7 +92,7 @@ export interface FileToolResult {
   output: string;
   resultText: string;
   readRange?: ToolReadRange;
-  image?: MessageImage;
+  image?: InlineImage;
 }
 
 export interface FileToolPolicy {

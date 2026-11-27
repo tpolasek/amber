@@ -13,6 +13,7 @@ import {
   GOAL_COMMAND_SUGGESTIONS,
   goalButtonLabel,
   goalCommandSuggestions,
+  imageSource,
   messageFrom,
   parseGitCommand,
   PLUGIN_COMMAND_SUGGESTIONS,
@@ -65,6 +66,11 @@ test("formats client counts, durations, runtimes, and errors", () => {
   assert.equal(taskRuntime({ startedAt: "2026-01-01T00:00:00.000Z", durationMs: 500 }, 0), 500);
   assert.equal(messageFrom(new Error("Broken")), "Broken");
   assert.equal(messageFrom("Broken"), "Something went wrong");
+  assert.equal(imageSource("amber.session.id", { mediaType: "image/png", data: "aGVsbG8=" }), "data:image/png;base64,aGVsbG8=");
+  assert.equal(
+    imageSource("amber.session.id", { mediaType: "image/jpeg", ref: `${"a".repeat(64)}.jpg` }),
+    `/api/sessions/amber.session.id/images/${"a".repeat(64)}.jpg`,
+  );
 });
 
 test("filters the archive by session metadata as content results load", () => {

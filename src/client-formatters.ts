@@ -1,4 +1,4 @@
-import type { Summary } from "./client-types.js";
+import type { MessageImage, Summary } from "./client-types.js";
 
 export function compactHeaderPath(path: string, homeDirectory: string): string {
   const displayed = path === homeDirectory
@@ -57,6 +57,13 @@ export function relativeTime(value: string, now = Date.now()): string {
 
 export function messageFrom(error: unknown): string {
   return error instanceof Error ? error.message : "Something went wrong";
+}
+
+/** Where the browser loads an image from: inline base64, or the session's stored-image route. */
+export function imageSource(sessionId: string, image: MessageImage): string {
+  return "ref" in image
+    ? `/api/sessions/${sessionId}/images/${image.ref}`
+    : `data:${image.mediaType};base64,${image.data}`;
 }
 
 export function filterSessionSummaries(summaries: Summary[], query: string): Summary[] {

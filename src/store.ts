@@ -1,13 +1,22 @@
 import { createReadStream } from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { appendFile, mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { appendFile, copyFile, link, mkdir, readdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { randomInt, randomUUID } from "node:crypto";
-import type { AgentSessionSummary, Message, Session, SessionSummary } from "./types.js";
+import { createHash, randomInt, randomUUID } from "node:crypto";
+import type { AgentSessionSummary, InlineImage, Message, Session, SessionSummary, StoredImage } from "./types.js";
 import { BASIC_ENGLISH_2000 } from "./basic-english-2000.js";
+import { isStoredImage } from "./message-images.js";
 
 const SESSION_ID = /^(?:[a-f0-9-]{36}|[a-z]+(?:\.[a-z]+){2})(?:\.[2-9]\d*)?(?:\.[a-z0-9]{8})*$/;
+/** Stored image file names: the content hash plus an extension naming its media type. */
+const IMAGE_REF = /^[a-f0-9]{64}\.(?:png|jpg|gif|webp)$/;
+const IMAGE_EXTENSION: Record<InlineImage["mediaType"], string> = {
+  "image/png": ".png",
+  "image/jpeg": ".jpg",
+  "image/gif": ".gif",
+  "image/webp": ".webp",
+};
 const SHORT_ID_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
 const SESSION_WORDS = [...new Set(
   BASIC_ENGLISH_2000
@@ -61,6 +70,7 @@ interface LogStats {
 export class SessionStore {
   readonly #directory: string;
   readonly #planDirectory: string;
+  readonly #imageDirectory: string;
   readonly #cacheLimit: number;
   readonly #cacheCharBudget: number;
   readonly #cache = new Map<string, Session>();
@@ -77,9 +87,11 @@ export class SessionStore {
     planDirectory = join(dirname(directory), "plans"),
     cacheLimit = CACHE_LIMIT_DEFAULT,
     cacheCharBudget = CACHE_CHAR_BUDGET_DEFAULT,
+    imageDirectory = join(dirname(directory), "images"),
   ) {
     this.#directory = directory;
     this.#planDirectory = planDirectory;
+    this.#imageDirectory = imageDirectory;
     this.#cacheLimit = cacheLimit;
     this.#cacheCharBudget = cacheCharBudget;
   }
@@ -88,6 +100,7 @@ export class SessionStore {
     await Promise.all([
       mkdir(this.#directory, { recursive: true }),
       mkdir(this.#planDirectory, { recursive: true }),
+      mkdir(this.#imageDirectory, { recursive: true }),
     ]);
   }
 
@@ -165,6 +178,27 @@ export class SessionStore {
     return session;
   }
 
+  /** Writes an image's bytes under the session's image directory, content-addressed so retries are idempotent. */
+  async storeImage(sessionId: string, image: InlineImage): Promise<StoredImage> {
+    if (!SESSION_ID.test(sessionId)) throw new Error("Invalid session id");
+    const bytes = Buffer.from(image.data, "base64");
+    const ref = `${createHash("sha256").update(bytes).digest("hex")}${IMAGE_EXTENSION[image.mediaType]}`;
+    await mkdir(this.#imageDirectoryPath(sessionId), { recursive: true });
+    await writeFile(this.#imagePath(sessionId, ref), bytes, { flag: "wx" }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "EEXIST") throw error;
+    });
+    return { mediaType: image.mediaType, ref };
+  }
+
+  /** The stored image's bytes, or null when the ref is malformed or its file is gone. */
+  async readImage(sessionId: string, ref: string): Promise<Buffer | null> {
+    if (!SESSION_ID.test(sessionId) || !IMAGE_REF.test(ref)) return null;
+    return readFile(this.#imagePath(sessionId, ref)).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+  }
+
   async remove(id: string): Promise<boolean> {
     if (!SESSION_ID.test(id)) return false;
     try {
@@ -175,6 +209,9 @@ export class SessionStore {
       await unlink(this.#planPath(id)).catch((error: NodeJS.ErrnoException) => {
         if (error.code !== "ENOENT") throw error;
       });
+      // The metadata unlink above is the commit point; a failure to clear the
+      // images only leaves an orphan directory, so it must not fail the request.
+      await rm(this.#imageDirectoryPath(id), { recursive: true, force: true }).catch(() => undefined);
       this.#cache.delete(id);
       this.#cacheCharsTotal -= this.#cacheChars.get(id) ?? 0;
       this.#cacheChars.delete(id);
@@ -229,6 +266,7 @@ export class SessionStore {
       ...(session.skillTouchedPaths ? { skillTouchedPaths: structuredClone(session.skillTouchedPaths) } : {}),
       ...(session.invokedSkills ? { invokedSkills: structuredClone(session.invokedSkills) } : {}),
     };
+    await this.#linkImages(session, fork.id);
     await this.save(fork);
     return fork;
   }
@@ -677,6 +715,37 @@ export class SessionStore {
   #planPath(id: string): string {
     return join(this.#planDirectory, `${id}.md`);
   }
+
+  #imageDirectoryPath(id: string): string {
+    return join(this.#imageDirectory, id);
+  }
+
+  #imagePath(id: string, ref: string): string {
+    return join(this.#imageDirectory, id, ref);
+  }
+
+  /** A fork shares its parent's image files; a source already gone leaves the fork's copy missing too. */
+  async #linkImages(parent: Session, forkId: string): Promise<void> {
+    const refs = new Set(
+      parent.messages.flatMap((message) => (message.images ?? []).flatMap((image) => isStoredImage(image) ? [image.ref] : [])),
+    );
+    if (refs.size === 0) return;
+    await mkdir(this.#imageDirectoryPath(forkId), { recursive: true });
+    await Promise.all([...refs].map(async (ref) => {
+      const from = this.#imagePath(parent.id, ref);
+      const to = this.#imagePath(forkId, ref);
+      try {
+        await link(from, to);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENOENT") return;
+        if (code !== "EXDEV" && code !== "EPERM") throw error;
+        await copyFile(from, to).catch((copyError: NodeJS.ErrnoException) => {
+          if (copyError.code !== "ENOENT") throw copyError;
+        });
+      }
+    }));
+  }
 }
 
 /** Fields whose match is already visible in the list, so no excerpt is needed. */
@@ -757,7 +826,7 @@ function residentChars(session: Session): number {
   let total = 0;
   for (const message of session.messages) {
     total += message.content.length + (message.thinking?.length ?? 0) + (message.thinkingSignature?.length ?? 0);
-    for (const image of message.images ?? []) total += image.data.length;
+    for (const image of message.images ?? []) total += isStoredImage(image) ? 0 : image.data.length;
     for (const call of message.toolCalls ?? []) total += call.output.length;
   }
   return total;

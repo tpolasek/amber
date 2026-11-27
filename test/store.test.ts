@@ -330,6 +330,56 @@ test("persists, forks, inherits, clears, and deletes plan mode state and files",
   await assert.rejects(stat(forkPlanPath), { code: "ENOENT" });
 });
 
+test("stores images content-addressed under the session and reads them back", async () => {
+  const root = await mkdtemp(join(tmpdir(), "amber-store-images-"));
+  const directory = join(root, "sessions");
+  const store = new SessionStore(directory);
+  await store.initialize();
+  const session = await store.create();
+  const data = Buffer.from("png bytes").toString("base64");
+
+  const stored = await store.storeImage(session.id, { mediaType: "image/png", data });
+  assert.match(stored.ref, /^[a-f0-9]{64}\.png$/);
+  assert.deepEqual(await readFile(join(root, "images", session.id, stored.ref)), Buffer.from("png bytes"));
+  // The same bytes store to the same file without complaint.
+  assert.deepEqual(await store.storeImage(session.id, { mediaType: "image/png", data }), stored);
+  assert.deepEqual(await store.readImage(session.id, stored.ref), Buffer.from("png bytes"));
+
+  assert.equal(await store.readImage(session.id, `${"a".repeat(64)}.png`), null);
+  assert.equal(await store.readImage(session.id, `../../${stored.ref}`), null);
+  await assert.rejects(store.storeImage("../escape", { mediaType: "image/png", data }), /Invalid session id/);
+});
+
+test("forks share the parent's stored images and removal deletes them", async () => {
+  const root = await mkdtemp(join(tmpdir(), "amber-store-images-"));
+  const directory = join(root, "sessions");
+  const store = new SessionStore(directory);
+  await store.initialize();
+  const session = await store.create();
+  const stored = await store.storeImage(session.id, { mediaType: "image/jpeg", data: Buffer.from("jpg bytes").toString("base64") });
+  session.messages.push({
+    id: "user-image", role: "user", content: "A picture", createdAt: new Date().toISOString(), status: "complete", images: [stored],
+  });
+  await store.save(session);
+
+  const fork = await store.createFork(session, {
+    id: "banner-image", role: "assistant", content: `Forked from session: ${session.id}`,
+    createdAt: new Date().toISOString(), status: "complete", kind: "fork-banner", sourceSessionId: session.id,
+  });
+  assert.deepEqual(fork.messages[0]?.images, [stored]);
+  const sourceStat = await stat(join(root, "images", session.id, stored.ref));
+  const forkStat = await stat(join(root, "images", fork.id, stored.ref));
+  assert.equal(forkStat.ino, sourceStat.ino);
+  assert.deepEqual(await store.readImage(fork.id, stored.ref), Buffer.from("jpg bytes"));
+
+  assert.equal(await store.remove(session.id), true);
+  await assert.rejects(stat(join(root, "images", session.id)), { code: "ENOENT" });
+  // The fork's hardlink keeps its own copy of the bytes.
+  assert.deepEqual(await store.readImage(fork.id, stored.ref), Buffer.from("jpg bytes"));
+  await store.remove(fork.id);
+  await assert.rejects(stat(join(root, "images", fork.id)), { code: "ENOENT" });
+});
+
 test("creates a linked plan implementation session with fresh history", async () => {
   const directory = await mkdtemp(join(tmpdir(), "amber-store-plan-impl-"));
   const store = new SessionStore(directory);

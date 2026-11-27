@@ -1,4 +1,12 @@
-import type { ImageMediaType, MessageImage, ProviderImageBlock, ProviderMessage } from "./types.js";
+import type {
+  ImageMediaType,
+  InlineImage,
+  Message,
+  MessageImage,
+  ProviderImageBlock,
+  ProviderMessage,
+  StoredImage,
+} from "./types.js";
 
 export const IMAGE_MEDIA_TYPES: readonly ImageMediaType[] = ["image/jpeg", "image/png", "image/gif", "image/webp"];
 /** Seven raw MiB stays below Anthropic's 10 MB base64-encoded image limit. */
@@ -43,21 +51,63 @@ export function sniffImageMediaType(buffer: Buffer): ImageMediaType | undefined 
   return undefined;
 }
 
-export function imageBlock(image: MessageImage): ProviderImageBlock {
+export function isStoredImage(image: MessageImage): image is StoredImage {
+  return "ref" in image;
+}
+
+export function imageBlock(image: InlineImage): ProviderImageBlock {
   return { type: "image", source: { type: "base64", media_type: image.mediaType, data: image.data } };
 }
 
-export function imageDataUrl(image: MessageImage): string {
+export function imageDataUrl(image: InlineImage): string {
   return `data:${image.mediaType};base64,${image.data}`;
 }
 
-export function parseMessageImages(input: unknown): { images: MessageImage[] } | { error: string } {
+/** A stored image becomes a real block only when its bytes were hydrated; a placeholder keeps the request valid without them. */
+export function imageContentBlock(
+  image: MessageImage,
+  imageData?: ReadonlyMap<string, string>,
+): ProviderImageBlock | { type: "text"; text: string } {
+  if (!isStoredImage(image)) return imageBlock(image);
+  const data = imageData?.get(image.ref);
+  return data === undefined
+    ? { type: "text", text: "[image unavailable]" }
+    : imageBlock({ mediaType: image.mediaType, data });
+}
+
+/**
+ * Loads base64 for every stored image from `fromIndex` on into `cache`,
+ * skipping entries already there and dropping the ones the window no longer
+ * references. A missing file stays absent.
+ */
+export async function hydrateProviderImages(
+  messages: readonly Message[],
+  fromIndex: number,
+  cache: Map<string, string>,
+  read: (ref: string) => Promise<string | null>,
+): Promise<void> {
+  const refs = new Set<string>();
+  for (const message of messages.slice(Math.max(0, fromIndex))) {
+    for (const image of message.images ?? []) {
+      if (isStoredImage(image)) refs.add(image.ref);
+    }
+  }
+  for (const ref of cache.keys()) {
+    if (!refs.has(ref)) cache.delete(ref);
+  }
+  await Promise.all([...refs].filter((ref) => !cache.has(ref)).map(async (ref) => {
+    const data = await read(ref);
+    if (data !== null) cache.set(ref, data);
+  }));
+}
+
+export function parseMessageImages(input: unknown): { images: InlineImage[] } | { error: string } {
   if (input === undefined || input === null) return { images: [] };
   if (!Array.isArray(input)) return { error: "images must be an array" };
   if (input.length > MAX_IMAGES_PER_MESSAGE) {
     return { error: `A message accepts at most ${MAX_IMAGES_PER_MESSAGE} images` };
   }
-  const images: MessageImage[] = [];
+  const images: InlineImage[] = [];
   let totalBytes = 0;
   for (const entry of input) {
     if (typeof entry !== "object" || entry === null) return { error: "Each image must be an object with mediaType and data" };

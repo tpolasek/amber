@@ -56,7 +56,7 @@ import { SETTINGS_TEMPLATE_SOURCE } from "./settings-template.js";
 import { loadProjectInstructions, loadUserInstructions } from "./user-instructions.js";
 import { AuthStorage } from "./auth-storage.js";
 import { OpenAICodexAuth } from "./openai-codex-oauth.js";
-import { buildProviderHistory, isModelMessage, isProviderMessage } from "./history.js";
+import { buildProviderHistory, isModelMessage, isProviderMessage, providerWindowStart } from "./history.js";
 import { generateSessionTitle, shouldAutoNameSession } from "./session-title.js";
 import { estimateHistoryTokens, formatCompactionBanner, generateCompactionSummary, shouldAutoCompact } from "./compaction.js";
 import { BASH_TOOL, BashExecutor, parseBashInput } from "./bash-tool.js";
@@ -142,7 +142,14 @@ import {
 import { btwSystemReminder, parseBtwInput } from "./btw.js";
 import type { LlmProvider, ThinkingLevel, ToolDefinition } from "./types.js";
 import type { Message, MessageImage, Session, SessionInvokedSkill, ToolCall } from "./types.js";
-import { MAX_MESSAGE_BODY_BYTES, parseMessageImages, providerImageLimitError } from "./message-images.js";
+import {
+  hydrateProviderImages,
+  imageMediaTypeForPath,
+  isStoredImage,
+  MAX_MESSAGE_BODY_BYTES,
+  parseMessageImages,
+  providerImageLimitError,
+} from "./message-images.js";
 import { parseThinkingLevel } from "./thinking-level.js";
 import { errorMessage } from "./errors.js";
 
@@ -231,6 +238,8 @@ const SESSION_PATH_ID = "([a-z0-9.-]+)";
 /** Stored message ids: UUIDs and 8-character short ids. */
 const MESSAGE_ID = /^(?:[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}|[a-z0-9]{8})$/;
 const sessionEventSubscribers = new Map<string, Set<ServerResponse>>();
+/** Hydrated image base64 per session object; bounded by the provider window and freed with the session. */
+const providerImageCaches = new WeakMap<Session, Map<string, string>>();
 
 interface AutomaticNameRun {
   controller: AbortController;
@@ -742,7 +751,7 @@ if (method === "POST" && queuedMessageMatch?.[1]) {
   const kind = body.kind === "command" ? "command" : body.kind === "message" ? "message" : undefined;
   const parsedImages = parseMessageImages(body.images);
   if ("error" in parsedImages) { json(response, 400, { error: parsedImages.error }); return true; }
-  const images = parsedImages.images;
+  const images = await externalizeImages(queuedMessageMatch[1], parsedImages.images);
   if ((!content && images.length === 0) || content.length > 32_000) {
     json(response, 400, { error: "Message must contain text or images; text is limited to 32,000 characters" });
     return true;
@@ -757,7 +766,7 @@ if (method === "POST" && queuedMessageMatch?.[1]) {
     return true;
   }
   if (kind === "message") {
-    const limitError = sessionImageLimitError(session, {
+    const limitError = await sessionImageLimitError(session, {
       id: randomUUID(), role: "user", content, createdAt: new Date().toISOString(), status: "complete",
       ...(images.length ? { images } : {}),
     });
@@ -808,6 +817,21 @@ if (method === "GET" && skillsMatch?.[1]) {
   json(response, 200, {
     skills: skills.map((skill) => ({ name: skill.name, description: skill.description })),
   });
+  return true;
+}
+
+const storedImageMatch = url.pathname.match(new RegExp(`^/api/sessions/${SESSION_PATH_ID}/images/([^/]+)$`));
+if (method === "GET" && storedImageMatch?.[1] && storedImageMatch[2]) {
+  const mediaType = imageMediaTypeForPath(storedImageMatch[2]);
+  const bytes = mediaType ? await store.readImage(storedImageMatch[1], storedImageMatch[2]) : null;
+  if (!bytes || !mediaType) { json(response, 404, { error: "Image not found" }); return true; }
+  response.writeHead(200, {
+    "content-type": mediaType,
+    // The file name is the content hash, so a stored image never changes.
+    "cache-control": "private, max-age=31536000, immutable",
+    "x-content-type-options": "nosniff",
+  });
+  response.end(bytes);
   return true;
 }
 
@@ -1049,7 +1073,9 @@ async function streamBtwAnswer(request: IncomingMessage, response: ServerRespons
   request.on("close", () => controller.abort());
   try {
     const provider = providerForSession(session);
-    const base = buildProviderHistory(session.messages, undefined, session.compaction, session.invokedSkills);
+    const base = buildProviderHistory(
+      session.messages, undefined, session.compaction, session.invokedSkills, await providerImages(session),
+    );
     const history = injectClaudeCodeUserContext([...base, { role: "user", content: question }]);
     const system = sessionSystemPrompt(session, sessionWorkingDirectory(session), provider.model);
     const blocks = Array.isArray(system) ? [...system, btwSystemReminder()] : [
@@ -1097,7 +1123,7 @@ async function streamMessage(request: IncomingMessage, response: ServerResponse,
     content = typeof body.content === "string" ? body.content.trim() : "";
     const parsedImages = parseMessageImages(body.images);
     if ("error" in parsedImages) { json(response, 400, { error: parsedImages.error }); return; }
-    images = parsedImages.images;
+    images = await externalizeImages(sessionId, parsedImages.images);
     if ((!content && images.length === 0) || content.length > 32_000) {
       return json(response, 400, { error: "Message must contain text or images; text is limited to 32,000 characters" });
     }
@@ -1138,7 +1164,7 @@ async function streamMessage(request: IncomingMessage, response: ServerResponse,
     ...(images.length ? { images } : {}),
   };
   if (userMessage) {
-    const limitError = sessionImageLimitError(session, userMessage);
+    const limitError = await sessionImageLimitError(session, userMessage);
     if (limitError) { json(response, 400, { error: limitError }); return; }
   }
   automaticNameRuns.get(sessionId)?.sessions.add(session);
@@ -1229,7 +1255,13 @@ async function streamMessage(request: IncomingMessage, response: ServerResponse,
       firstRound = false;
       const activeProvider = turnModel ? activeProviderCatalog().provider(turnModel) : providerForSession(session);
       const thinkingLevel = turnEffort ?? session.thinkingLevel;
-      const baseHistory = buildProviderHistory(session.messages, assistantMessage.id, session.compaction, session.invokedSkills);
+      const baseHistory = buildProviderHistory(
+        session.messages,
+        assistantMessage.id,
+        session.compaction,
+        session.invokedSkills,
+        await providerImages(session),
+      );
       const historyLimitError = providerImageLimitError(baseHistory);
       if (historyLimitError) throw new Error(historyLimitError);
       const history = session.agentType
@@ -1618,6 +1650,7 @@ async function streamMessage(request: IncomingMessage, response: ServerResponse,
               if (result.readRange) call.readRange = result.readRange;
               resultText = result.resultText;
               if (result.image) {
+                const stored = await store.storeImage(session.id, result.image);
                 const imageResultMessage: Message = {
                   id: randomUUID(),
                   role: "user",
@@ -1626,14 +1659,14 @@ async function streamMessage(request: IncomingMessage, response: ServerResponse,
                   status: "complete",
                   kind: "tool-result",
                   toolUseId: call.id,
-                  images: [result.image],
+                  images: [stored],
                 };
-                const imageLimitError = sessionImageLimitError(session, imageResultMessage);
+                const imageLimitError = await sessionImageLimitError(session, imageResultMessage);
                 if (imageLimitError) {
                   if (session.fileReadState) delete session.fileReadState[result.filePath];
                   throw new Error(imageLimitError);
                 }
-                resultImages = [result.image];
+                resultImages = [stored];
               }
               await recordTouchedPath(session, result.filePath);
             } catch (error) {
@@ -1729,7 +1762,7 @@ async function streamMessage(request: IncomingMessage, response: ServerResponse,
 
       // Crossed the auto-compact threshold: queue the server /compact and take
       // it now that the tool batch has finished.
-      if (shouldAutoCompactSession(session)) queuedSessionMessages.enqueueCompaction(sessionId);
+      if (await shouldAutoCompactSession(session)) queuedSessionMessages.enqueueCompaction(sessionId);
       takeReadyInputs();
 
       const roundWasInterrupted = interruptions.length > 0;
@@ -2467,24 +2500,46 @@ async function listDirectoryCompletions(response: ServerResponse, sessionId: str
   json(response, 200, { directories });
 }
 
-function shouldAutoCompactSession(session: Session): boolean {
+async function shouldAutoCompactSession(session: Session): Promise<boolean> {
   if (session.autoCompactDisabled) return false;
   if (!compactionTarget(session)) return false;
   // Agent sub-sessions only compact when the agent opts in; disabled by default.
   if (session.agentType && !agentDefinitions.find((agent) => agent.type === session.agentType)?.compact) return false;
   const catalog = activeProviderCatalog();
   const compactTokens = catalog.model(session.model && catalog.has(session.model) ? session.model : undefined).compactTokens;
-  const history = buildProviderHistory(session.messages, undefined, session.compaction);
+  const history = buildProviderHistory(session.messages, undefined, session.compaction, undefined, await providerImages(session));
   return shouldAutoCompact(compactTokens, sessionContextTokens(session), history);
 }
 
-function sessionImageLimitError(session: Session, appendedMessage?: Message): string | undefined {
+async function sessionImageLimitError(session: Session, appendedMessage?: Message): Promise<string | undefined> {
   return providerImageLimitError(buildProviderHistory(
     appendedMessage ? [...session.messages, appendedMessage] : session.messages,
     undefined,
     session.compaction,
     session.invokedSkills,
+    await providerImages(session, appendedMessage),
   ));
+}
+
+/** Base64 for the stored images in the session's provider window, read from disk once per session object. */
+async function providerImages(session: Session, appendedMessage?: Message): Promise<ReadonlyMap<string, string>> {
+  let cache = providerImageCaches.get(session);
+  if (!cache) {
+    cache = new Map();
+    providerImageCaches.set(session, cache);
+  }
+  await hydrateProviderImages(
+    appendedMessage ? [...session.messages, appendedMessage] : session.messages,
+    providerWindowStart(session.messages, session.compaction) + 1,
+    cache,
+    async (ref) => (await store.readImage(session.id, ref))?.toString("base64") ?? null,
+  );
+  return cache;
+}
+
+/** Moves new inline images to disk so nothing downstream carries their base64. */
+async function externalizeImages(sessionId: string, images: MessageImage[]): Promise<MessageImage[]> {
+  return Promise.all(images.map((image) => isStoredImage(image) ? image : store.storeImage(sessionId, image)));
 }
 
 function compactionTarget(session: Session): Message | undefined {
@@ -2515,7 +2570,8 @@ async function compactSession(
     throw new Error(session.compaction ? "No new conversation to compact" : "No conversation to compact");
   }
 
-  const history = buildProviderHistory(session.messages, undefined, session.compaction);
+  const imageData = await providerImages(session);
+  const history = buildProviderHistory(session.messages, undefined, session.compaction, undefined, imageData);
   const beforeTokens = estimateHistoryTokens(history);
   const summary = await generateCompactionSummary(providerForSession(session), history, signal, onProgress);
   const now = new Date().toISOString();
@@ -2529,7 +2585,7 @@ async function compactSession(
     coveredMessageCount,
   };
   const afterTokens = estimateHistoryTokens(
-    buildProviderHistory(session.messages, undefined, compaction, session.invokedSkills),
+    buildProviderHistory(session.messages, undefined, compaction, session.invokedSkills, imageData),
   );
   session.compaction = compaction;
   clearReadCache(session);
@@ -2775,7 +2831,9 @@ async function executeCommand(request: IncomingMessage, response: ServerResponse
   }
   if (command === "/usage") {
     const chatMessages = session.messages.filter(isModelMessage);
-    const activeHistory = buildProviderHistory(session.messages, undefined, session.compaction);
+    const activeHistory = buildProviderHistory(
+      session.messages, undefined, session.compaction, undefined, await providerImages(session),
+    );
     const assistantMessages = chatMessages.filter((message) => message.role === "assistant" && message.status === "complete");
     const latestUsage = assistantMessages.slice().reverse().find((message) => message.usage)?.usage;
     const sessionUsage = aggregateSessionTokenUsage(chatMessages);

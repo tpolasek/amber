@@ -10,6 +10,7 @@ import {
   gitCommandSuggestions,
   goalButtonLabel,
   goalCommandSuggestions,
+  imageSource,
   messageFrom,
   parseGitCommand,
   pluginCommandSuggestions,
@@ -116,6 +117,7 @@ import {
   type BackgroundTask,
   type Config,
   type DirectoryCompletion,
+  type InlineImage,
   type Message,
   type MessageImage,
   type PlanModeRequest,
@@ -182,7 +184,7 @@ let agentSessionsOwnerId: string | null = null;
 let dismissedAgentSessionIds = new Set<string>();
 let agentSessionsRequest = 0;
 let agentSessionsPollTimer: number | undefined;
-let queuedMessage: { sessionId: string; content: string; kind: "message" | "command"; queuedAt: number; images?: MessageImage[] } | null = null;
+let queuedMessage: { sessionId: string; content: string; kind: "message" | "command"; queuedAt: number; images?: InlineImage[] } | null = null;
 
 const SUPPORTED_IMAGE_TYPES: ReadonlySet<string> = new Set(IMAGE_MEDIA_TYPES);
 interface PendingImage { mediaType: MessageImage["mediaType"]; data: string; name: string; bytes: number }
@@ -836,7 +838,7 @@ function decorateStreamingMessage(snapshot: SessionSnapshot): void {
   }
 }
 
-async function sendMessage(queuedContent?: string, queuedImages?: MessageImage[]): Promise<void> {
+async function sendMessage(queuedContent?: string, queuedImages?: InlineImage[]): Promise<void> {
   const session = state.session;
   const content = (queuedContent ?? elements.prompt.value).trim();
   const images = queuedImages ?? pendingImages.map(({ mediaType, data }) => ({ mediaType, data }));
@@ -2027,10 +2029,12 @@ function toolStatusText(call: ToolCall): string {
 function renderMessageImages(container: HTMLElement, images: MessageImage[]): void {
   container.replaceChildren();
   container.hidden = images.length === 0;
+  const sessionId = state.session?.id;
+  if (!sessionId) return;
   for (const image of images) {
     const img = document.createElement("img");
     img.loading = "lazy";
-    img.src = `data:${image.mediaType};base64,${image.data}`;
+    img.src = imageSource(sessionId, image);
     img.alt = "Attached image";
     img.addEventListener("click", () => img.classList.toggle("expanded"));
     container.append(img);
@@ -2095,13 +2099,14 @@ function renderToolCalls(container: HTMLElement, calls: ToolCall[]): void {
       card.append(meta);
     }
     const images = call.images?.length ? call.images : persistedToolResultImages(call.id);
-    if (images.length) {
+    const sessionId = state.session?.id;
+    if (images.length && sessionId) {
       const callImages = document.createElement("div");
       callImages.className = "tool-call-images";
       for (const image of images) {
         const img = document.createElement("img");
         img.loading = "lazy";
-        img.src = `data:${image.mediaType};base64,${image.data}`;
+        img.src = imageSource(sessionId, image);
         img.alt = "Tool result image";
         callImages.append(img);
       }

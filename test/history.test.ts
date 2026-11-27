@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildProviderHistory } from "../src/history.js";
+import { buildProviderHistory, providerWindowStart } from "../src/history.js";
 import type { Message } from "../src/types.js";
 
 test("provider history excludes commands, fork banners, streaming messages, and the current response", () => {
@@ -399,6 +399,49 @@ test("provider history attaches image reads to tool results", () => {
       cache_control: { type: "ephemeral" },
     }],
   });
+});
+
+test("provider history emits stored images from hydrated data and a placeholder otherwise", () => {
+  const now = new Date().toISOString();
+  const ref = `${"a".repeat(64)}.png`;
+  const messages: Message[] = [
+    { id: "user", role: "user", content: "What is in this picture?", createdAt: now, status: "complete", images: [{ mediaType: "image/png", ref }] },
+  ];
+
+  assert.deepEqual(buildProviderHistory(messages, undefined, undefined, undefined, new Map([[ref, "aGVsbG8="]])), [{
+    role: "user",
+    content: [
+      { type: "image", source: { type: "base64", media_type: "image/png", data: "aGVsbG8=" } },
+      { type: "text", text: "What is in this picture?", cache_control: { type: "ephemeral" } },
+    ],
+  }]);
+  // The text block stays, so the message is still valid for the provider.
+  assert.deepEqual(buildProviderHistory(messages), [{
+    role: "user",
+    content: [
+      { type: "text", text: "[image unavailable]" },
+      { type: "text", text: "What is in this picture?", cache_control: { type: "ephemeral" } },
+    ],
+  }]);
+});
+
+test("provider window starts after the compact banner when one follows the stored boundary", () => {
+  const base = { role: "assistant" as const, content: "", createdAt: new Date().toISOString(), status: "complete" as const };
+  const messages: Message[] = [
+    { ...base, id: "boundary" },
+    { ...base, id: "banner", kind: "compact-banner" },
+    { ...base, id: "after" },
+  ];
+  const compaction = {
+    summary: "Earlier conversation",
+    throughMessageId: "boundary",
+    createdAt: base.createdAt,
+    coveredMessageCount: 1,
+  };
+  assert.equal(providerWindowStart(messages, compaction), 1);
+  assert.equal(providerWindowStart([messages[0]!, messages[2]!], compaction), 0);
+  assert.equal(providerWindowStart(messages), -1);
+  assert.equal(providerWindowStart(messages, { ...compaction, throughMessageId: "missing" }), -1);
 });
 
 test("provider history answers tool calls whose run died mid-execution", () => {

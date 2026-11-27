@@ -6,10 +6,19 @@ export type ThinkingLevel = "none" | "low" | "medium" | "high" | "xhigh" | "max"
 export type ImageMediaType = "image/jpeg" | "image/png" | "image/gif" | "image/webp";
 
 /** Base64-encoded image bytes (no data: URL prefix). */
-export interface MessageImage {
+export interface InlineImage {
   mediaType: ImageMediaType;
   data: string;
 }
+
+/** Image bytes kept under the session's image directory; `ref` is the file name. */
+export interface StoredImage {
+  mediaType: ImageMediaType;
+  ref: string;
+}
+
+/** Messages written before images were stored on disk still carry inline base64. */
+export type MessageImage = InlineImage | StoredImage;
 
 export interface ImageSource {
   type: "base64";

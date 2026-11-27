@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  hydrateProviderImages,
   imageDataUrl,
   imageMediaTypeForPath,
+  isStoredImage,
   MAX_IMAGE_BYTES,
   MAX_IMAGES_PER_MESSAGE,
   MAX_TOTAL_IMAGE_BYTES,
@@ -11,7 +13,7 @@ import {
   sniffImageMediaType,
   stripProviderImages,
 } from "../src/message-images.js";
-import type { ProviderMessage } from "../src/types.js";
+import type { Message, ProviderMessage } from "../src/types.js";
 
 const PNG_BASE64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString("base64");
 
@@ -40,6 +42,30 @@ test("sniffs media types from magic bytes", () => {
 
 test("formats data URLs", () => {
   assert.equal(imageDataUrl({ mediaType: "image/png", data: "aGVsbG8=" }), "data:image/png;base64,aGVsbG8=");
+  assert.equal(isStoredImage({ mediaType: "image/png", data: "aGVsbG8=" }), false);
+  assert.equal(isStoredImage({ mediaType: "image/png", ref: `${"a".repeat(64)}.png` }), true);
+});
+
+test("hydrates only the stored images inside the provider window", async () => {
+  const now = new Date().toISOString();
+  const ref = (character: string) => `${character.repeat(64)}.png`;
+  const stored = (character: string) => ({ mediaType: "image/png" as const, ref: ref(character) });
+  const messages: Message[] = [
+    { id: "summarized", role: "user", content: "Old", createdAt: now, status: "complete", images: [stored("0")] },
+    { id: "in-window", role: "user", content: "New", createdAt: now, status: "complete", images: [stored("a"), stored("b")] },
+    { id: "gone", role: "user", content: "Missing file", createdAt: now, status: "complete", images: [stored("c")] },
+    { id: "inline", role: "user", content: "Legacy", createdAt: now, status: "complete", images: [{ mediaType: "image/png", data: "aGVsbG8=" }] },
+  ];
+  const cache = new Map([[ref("0"), "c3RhbGU="], [ref("b"), "Yg=="]]);
+  const reads: string[] = [];
+
+  await hydrateProviderImages(messages, 1, cache, async (imageRef) => {
+    reads.push(imageRef);
+    return imageRef === ref("c") ? null : `${imageRef.slice(0, 1)}29jZQ==`;
+  });
+
+  assert.deepEqual(reads, [ref("a"), ref("c")]);
+  assert.deepEqual([...cache], [[ref("b"), "Yg=="], [ref("a"), "a29jZQ=="]]);
 });
 
 test("parses valid image arrays", () => {
